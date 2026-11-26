@@ -150,7 +150,13 @@ class Heartbeat:
 
 def _git(cwd: Path, *args: str) -> str:
     result = subprocess.run(
-        ["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=300, check=False
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",  # diffs may carry non-UTF-8 payloads (e.g. windows-1251 XML)
+        timeout=300,
+        check=False,
     )
     if result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip()}")

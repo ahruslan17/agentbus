@@ -731,3 +731,26 @@ def test_thread_without_base_file_falls_back_to_merge_base(
     assert "legacy.txt" in patch
     assert result["meta"]["files_changed"] == ["legacy.txt"]
     assert result["meta"]["patch_bytes"] > 0
+
+
+def test_git_diff_tolerates_non_utf8_payload(tmp_path: Path) -> None:
+    """A windows-1251 file in the diff must not crash the result collection."""
+    from agentbus.worker import _git
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "t@example.com"],
+        ["config", "user.name", "t"],
+        ["commit", "-q", "--allow-empty", "-m", "base"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    (repo / "cbr.xml").write_bytes("<Name>Доллар США</Name>\n".encode("cp1251"))
+    subprocess.run(["git", "-C", str(repo), "add", "cbr.xml"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "fixture"], check=True)
+
+    patch = _git(repo, "diff", "HEAD~1..HEAD")
+
+    assert "cbr.xml" in patch
+    assert "�" in patch
