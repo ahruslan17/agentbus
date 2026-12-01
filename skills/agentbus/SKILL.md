@@ -7,9 +7,10 @@ description: "Delegating tasks to an OpenCode executor on the host through the l
 
 You are the planner and reviewer. The executor — OpenCode on the host — does the work
 in a separate git worktree and returns a report with a diff. The executor pool is
-elastic: it takes every queued task and runs one executor per message, so there is no
-fixed parallelism limit. You have no network: everything goes through a directory that
-Cage has already shared into the VM.
+elastic: every queued task starts immediately, so there is no fixed parallelism limit.
+A thread is still the unit of isolation — one worktree, one branch and one OpenCode
+session. You have no network: everything goes through a directory that Cage has already
+shared into the VM.
 
 ## Tools
 
@@ -55,7 +56,9 @@ What `meta` must contain:
 
 Optional: `checks: true` — run `make check` in the worktree (expensive: starts Docker);
 `checks_parallel: true` — when the project's tests are isolated and do not interfere,
-so the check does not take the repository lock.
+so the check does not take the repository lock. Do not use it for a web project whose
+worktrees share one `node_modules`: parallel vitest runs then fail with
+`ERR_MODULE_NOT_FOUND`. By default checks of one repository are serialised.
 
 `--repo` is an absolute path. The executor only accepts whatever the host sets in
 `AGENTBUS_REPOS`; anything else is rejected. `--base` — the branch or commit to start
@@ -84,12 +87,15 @@ $CB send --to local-opencode \
 ## Parallelism
 
 There is no slot cap: every queued task is leased and started by its own one-shot
-executor, so any number of tasks can run at once.
+executor, so any number of independent threads can run at once.
 
-- Send independent tickets right away, including several tasks into one thread: they
-  run in parallel, each in its own worktree and own OpenCode session.
-- Dependent work still needs the previous result: send it after reviewing, and merge
-  accepted branches in dependency order to avoid merge conflicts.
+- Send independent tickets (different threads) right away: free executors pick them up
+  simultaneously.
+- A thread is one worktree, one branch and one OpenCode session. The queue will not hand
+  out a second message of a thread while one is `leased`, so same-thread work stays
+  sequential and cannot overwrite itself.
+- Send a dependent ticket only after the previous one is accepted and merged into the
+  main branch, otherwise it starts from main and you get a conflict for no reason.
 - Fairness between sessions (the sender with fewer current leases first) is the queue's
   job, not yours.
 
@@ -122,13 +128,20 @@ to one interval.
 
 ```
 status: 3s ago
+slots: 1 busy, 0 idle, elastic pool, no cap, 7 finished
 local-opencode#0 busy m_… [OPS-prune] 4m
-local-opencode#1 idle
 m_… [T11] leased by local-opencode#1, attempt 1, 6m
 m_… [T12] queued, ~2nd in line
 m_… [T13] done → result m_…
 ```
 
+- `slots:` — how many live slots are busy or idle. `elastic pool, no cap` means the
+  worker will start a new executor for every queued task. Stopped and stale one-shot
+  slots are counted as `finished` and are not printed.
+- `busy m_… [ticket] 4m` — a live executor and how long it has held the lease.
+- `over 40m, likely stuck` — the lease is older than the planning limit. A task is
+  killed after 90 minutes (`AGENTBUS_TASK_TIMEOUT`), so plan tickets for about 40
+  minutes and split anything longer.
 - `queued, ~2nd in line` — an estimate based on the number of earlier messages for the
   same recipient; the queue is more accurate than this number, so a lease can overtake
   it.
@@ -152,9 +165,9 @@ $CB patch <id>                 # the thread's accumulated diff
 cat ~/.agentbus/<mailbox>/inbox/<id>/attempt.diff   # diff of the last attempt only
 ```
 
-The executor works on the `agentbus/<thread_id>--<message_id>` branch. It does not push
-and does not merge. Every message has its own branch; the reply `meta.worktree` and
-`meta.branch` identify it.
+The executor works on the `agentbus/<thread_id>` branch. It does not push and does not
+merge. Every thread has one branch; the reply `meta.worktree` and `meta.branch` identify
+it. A one-off `meta.isolate=true` message gets `agentbus/<message_id>` instead.
 
 ## Review
 
@@ -169,16 +182,23 @@ and does not merge. Every message has its own branch; the reply `meta.worktree` 
 
 ## Verdict and acceptance
 
-A verdict is a new message, so by default it starts from a fresh worktree and a fresh
-OpenCode session. To continue in the worktree of the result you are reviewing, pass its
-path explicitly:
+A verdict is a new message of the same thread, so it returns to the same worktree, the
+same branch and the same OpenCode session. The executor sees the code and the context of
+the previous attempt; nothing has to be passed by hand:
 
 ```bash
-WT=$($CB show <result_id> | jq -r .meta.worktree)
 $CB reply <result_id> --kind verdict \
-  --meta "{\"worktree\":\"$WT\"}" \
   --body "There is no test for empty input. Also drop the debug print in api.py:112."
 ```
+
+If the previous attempt timed out, the worker commits its unfinished files before
+replying, with an `attempt N (timeout)` commit, so the verdict continues from that
+state instead of starting over. `patch.diff` stays cumulative for the thread and
+`attempt.diff` contains only the last attempt.
+
+`--meta '{"isolate": true}'` is an escape hatch for a one-off message that must not
+touch the thread's worktree; it starts a fresh branch and session and loses the thread
+context. Do not use it for ordinary rework.
 
 `cb reply --kind verdict` sets `meta.decision = "rework"` by default and inherits
 `ticket`. For a question without code changes: `--kind question`. Once you accept the
@@ -188,10 +208,11 @@ marking it accepted.
 
 ## Merge
 
-The worker commits every message to its own branch. Merge accepted results by their
-branch from the reply (`meta.branch`, `git merge <branch>`) or apply the stored patch;
-never merge branches you have not reviewed. The executor does not push and does not
-merge. Deploy tasks are explicit `meta.worktree=false` tasks and leave no branch behind.
+The worker commits every attempt to the thread branch, `agentbus/<thread_id>`. Merge
+accepted results by that branch from the reply (`meta.branch`) or apply the stored patch
+(`meta.worktree` + `git merge <branch>`); never merge a branch you have not reviewed.
+The executor does not push and does not merge. Deploy tasks are explicit
+`meta.worktree=false` tasks and leave no branch behind.
 
 ## What not to do from the VM
 
@@ -211,8 +232,10 @@ plus history and statistics per mailbox, repository and model.
 
 - `failed` — `cb show <id>` prints `meta.state_note`: usually the repository is outside
   the allowlist or the task was missing a required field.
-- The task was killed by a timeout — the report arrives with `timeout: true`, the log is
-  in `run.log`. Split the task into smaller pieces.
+- The task was killed by the 90-minute timeout — the report arrives with
+  `timeout: true`, unfinished work is committed on the thread branch, and the log is in
+  `run.log`. Send a verdict to continue from that state, or split the task into smaller
+  pieces.
 - No reply for more than five minutes on a small task — tell the human: the worker or
   the service may be down.
 - Diffs larger than 256 KiB are truncated: `meta.patch_bytes` holds the real size

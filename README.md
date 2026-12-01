@@ -7,16 +7,17 @@ and sends back a report with a diff; the planner reads it and issues a verdict.
 Postgres is the only state; agents only talk to the API over HTTP.
 
 There can be many mailboxes and many executors. A mailbox is a folder in a shared
-directory: one planner session per project, no configuration. Executors are a pool of
-slots on the host: each slot takes its own thread, so independent tickets run in
-parallel. The local dashboard shows what is running now and what happened before; the
-full event log (`events`) and the slot registry (`workers`) live in Postgres.
+directory: one planner session per project, no configuration. Executors run on the host
+as an elastic pool: every queued task starts one executor, so independent threads run in
+parallel while one thread keeps one worktree, one branch and one session. The local
+dashboard shows what is running now and what happened before; the full event log
+(`events`) and the slot registry (`workers`) live in Postgres.
 
 ```
 ┌─ VM (sandbox) ───────────┐        ┌─ host ─────────────────────────────────┐
 │ planner + cb, N mailboxes│  files │ API (FastAPI)  →  Postgres (event log)  │
 │  send / wait / reply     │◄──────►│ bridge         →  .agentbus/<mailbox>/  │
-└──────────────────────────┘        │ worker: N slots → opencode run         │
+└──────────────────────────┘        │ worker: elastic pool → opencode run    │
                                     │ dashboard: 127.0.0.1:8787/ui/          │
                                     └────────────────────────────────────────┘
 ```
@@ -46,7 +47,7 @@ Start it in two terminals (or use the systemd units from `deploy/`):
 
 ```bash
 make api      # API on 127.0.0.1:8787
-make worker   # executor pool: AGENTBUS_WORKER_SLOTS slots
+make worker   # executor: elastic pool, or AGENTBUS_WORKER_SLOTS fixed slots
 ```
 
 Install the user units as symlinks:
@@ -90,12 +91,13 @@ ab reply m_... --kind verdict "Rework X and Y"
 ab lease cage-claude --wait 60 --owner 'local-opencode#0'
 ```
 
-Independent tickets in different threads can be sent at once: the slot pool picks them
-up in parallel. Every message gets its own worktree, branch
-`agentbus/<thread_id>--<message_id>` and its own OpenCode session, so several messages
-of one thread also run in parallel and cannot collide. Because branches are not shared,
-take the diff from the reply (`ab artifact <result> patch.diff`) or pass
-`meta.worktree` from an earlier reply if a later task must continue in that worktree.
+Independent tickets in different threads can be sent at once: the pool picks them up in
+parallel. A thread is one worktree, one branch `agentbus/<thread_id>` and one OpenCode
+session, so a verdict returns to the same code and context. The queue will not lease a
+second message of a thread while the first one is running; the work stays sequential
+inside the thread. `patch.diff` is cumulative from the base commit, `attempt.diff` covers
+only the last attempt. A one-off message with `meta.isolate=true` gets its own
+`agentbus/<message_id>` branch and a fresh session.
 
 Tasks that do not produce code — research, deploys, ops — can skip the worktree:
 `--meta '{"worktree": false}'` runs inside the repository checkout itself, and
@@ -103,7 +105,10 @@ Tasks that do not produce code — research, deploys, ops — can skip the workt
 task is never committed, no diff is collected, and the result reports `meta.cwd`.
 
 An executor is a plain loop: `lease → opencode run → reply`. The worker commits the
-message branch itself; review and merge stay with humans.
+thread branch itself; review and merge stay with humans. A task with `meta.checks=true`
+runs `make check` in the worktree; checks of one repository are serialised by default,
+because web worktrees may share `node_modules` (`checks_parallel=true` opts out only for
+isolated test suites).
 
 ## Sandbox without a network: the file bridge
 
@@ -203,12 +208,16 @@ now. The file holds no token and no message bodies; for someone else's slot only
 mailbox name (`sender`) is exposed. If the API is down, the bridge writes
 `{"generated_at", "error"}` and keeps moving outbox/inbox.
 
-`cb status` reads that file: the first line is its age (`status: 3s ago`), then slots
-(`local-opencode#0 busy m_… [T2.1] 4m`), then your messages
-(`m_… [T2.1] leased by local-opencode#1, attempt 1`; `queued, ~2nd in line` is an
-estimate from the queue, and a lease can jump ahead of it; `done → result m_…`). `--json`
-prints the file as is, `--log` prints `log_tail` of leased messages, and `id ...` filters
-messages. A file older than `max(30, 6*interval)` seconds, or a missing file, means
+`cb status` reads that file: the first line is its age (`status: 3s ago`), then a
+`slots:` summary, then live slots (`local-opencode#0 busy m_… [T2.1] 4m`) and your
+messages (`m_… [T2.1] leased by local-opencode#1, attempt 1`; `queued, ~2nd in line` is
+an estimate from the queue, and a lease can jump ahead of it; `done → result m_…`).
+Stopped and stale one-shot slots are counted as `finished` and are not printed; an
+elastic pool without fixed slots is shown as `elastic pool, no cap`. A lease older than
+40 minutes gets `over 40m, likely stuck`: the task is killed after 90 minutes
+(`AGENTBUS_TASK_TIMEOUT`), so plan tickets for about 40 minutes. `--json` prints the
+file as is, `--log` prints `log_tail` of leased messages, and `id ...` filters messages.
+A file older than `max(30, 6*interval)` seconds, or a missing file, means
 `status is stale` and exit code 2. If the file exists, `cb wait` prints state transitions
 of the messages it waits for to stderr (`m_… queued → leased by …`). `cb env` shows the
 file's age.
@@ -320,7 +329,8 @@ Variables (the full list is in `.env.example`):
 
 | Variable | What it does |
 |---|---|
-| `AGENTBUS_WORKER_SLOTS` | executor slots; `0` = unlimited elastic pool (one one-shot slot per leased message), 1 by default, 3–4 recommended as a RAM guard |
+| `AGENTBUS_WORKER_SLOTS` | executor slots; `0` = unlimited elastic pool (one one-shot slot per leased message), 1 by default, 3–4 as a fixed RAM guard |
+| `AGENTBUS_TASK_TIMEOUT` | hard limit of one task, 5400 s (90 min); plan tickets for about 40 min, `cb status` warns at that point |
 | `AGENTBUS_PER_SENDER_LEASES` | cap of concurrent leases per sender (0 = no cap) |
 | `AGENTBUS_ALLOWED_HOSTS` | allowed dashboard `Host` values, comma separated |
 | `AGENTBUS_REPOS` | directories the worker may run in, comma separated |
@@ -334,9 +344,9 @@ Variables (the full list is in `.env.example`):
 Worktrees, artifacts and the event log keep growing. A closed thread is one with no
 `queued`/`leased` messages. `make prune` keeps the last `KEEP` closed threads (by
 `updated_at`, 50 by default) and removes for the rest
-`~/.local/state/agentbus/worktrees/<message_id>` via `git worktree remove --force`
-(and the legacy `worktrees/<thread>`),
-`artifacts/<message_id>` and `threads/<thread>.json`. Database rows are not touched.
+`~/.local/state/agentbus/worktrees/<thread_id>` via `git worktree remove --force`
+(plus `worktrees/<message_id>` for isolated messages and old per-message worktrees),
+`artifacts/<message_id>` and `threads/<thread_id>.json`. Database rows are not touched.
 
 A worktree with unsaved work is skipped together with its artifacts and base file: a
 dirty `git status` (`uncommitted changes: N files`; ignored files like `.venv/` do not
@@ -374,10 +384,12 @@ message, heartbeat.
 Types: `task`, `fix`, `question`, `note` (work); `result`, `verdict`, `ack` (replies).
 States: `queued → leased → done | failed | cancelled`.
 
-Leasing runs under a short advisory lock: any queued message can be handed out, including
-several messages of the same thread. Fairness gives the sender with fewer current leases
-first, then the oldest message. `AGENTBUS_PER_SENDER_LEASES` limits concurrent leases of
-one session. An expired lease returns to the queue on the next lease and `attempt` grows.
+Leasing runs under a short advisory lock: the worker gets any queued message whose thread
+has nothing leased. One thread means one worktree, branch and OpenCode session, so two
+messages of a thread never run at once; independent threads are leased in parallel.
+Fairness gives the sender with fewer current leases first, then the oldest message.
+`AGENTBUS_PER_SENDER_LEASES` limits concurrent leases of one session. An expired lease
+returns to the queue on the next lease and `attempt` grows.
 
 ## Security model
 
@@ -388,7 +400,8 @@ one session. An expired lease returns to the queue on the next lease and `attemp
 - The `Host` header is checked against `AGENTBUS_ALLOWED_HOSTS` (defaults to
   `127.0.0.1:<port>,localhost:<port>`) to block DNS rebinding.
 - The worker refuses to run in a repository outside `AGENTBUS_REPOS`.
-- `/file` reads only inside the message worktree; going above it returns 400.
+- `/file` reads only inside the task worktree or the allowed repository directory; going
+  above it returns 400.
 - The worker never pushes and never merges. Review belongs to the planner, merging to a
   human.
 
