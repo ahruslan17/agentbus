@@ -91,12 +91,19 @@ ab lease cage-claude --wait 60 --owner 'local-opencode#0'
 ```
 
 Independent tickets in different threads can be sent at once: the slot pool picks them
-up in parallel. Send a dependent ticket after the previous one is merged. One thread =
-one worktree = one branch `agentbus/<thread_id>` = one OpenCode session, so review fixes
-land where the task was and two tasks in the same thread never overlap.
+up in parallel. Every message gets its own worktree, branch
+`agentbus/<thread_id>--<message_id>` and its own OpenCode session, so several messages
+of one thread also run in parallel and cannot collide. Because branches are not shared,
+take the diff from the reply (`ab artifact <result> patch.diff`) or pass
+`meta.worktree` from an earlier reply if a later task must continue in that worktree.
+
+Tasks that do not produce code — research, deploys, ops — can skip the worktree:
+`--meta '{"worktree": false}'` runs inside the repository checkout itself, and
+`--meta '{"worktree": false, "cwd": "/allowed/dir"}'` runs in that directory. Such a
+task is never committed, no diff is collected, and the result reports `meta.cwd`.
 
 An executor is a plain loop: `lease → opencode run → reply`. The worker commits the
-thread branch itself; review and merge stay with humans — `git merge agentbus/<thread_id>`.
+message branch itself; review and merge stay with humans.
 
 ## Sandbox without a network: the file bridge
 
@@ -281,7 +288,7 @@ head -3 ~/.claude/skills/agentbus/SKILL.md
 
 ## What the executor reports
 
-Reply `meta`: `worktree`, `branch`, `repo`, `files_changed`, `diff_stat`, `base_commit`,
+Reply `meta`: `worktree`, `cwd`, `branch`, `repo`, `files_changed`, `diff_stat`, `base_commit`,
 `head_commit`, `attempt_files_changed`, `exit_code`, `duration_seconds`, `timeout`,
 `usage`, `checks`, `session_id`, `model`, `harness`, `artifacts`.
 
@@ -313,7 +320,7 @@ Variables (the full list is in `.env.example`):
 
 | Variable | What it does |
 |---|---|
-| `AGENTBUS_WORKER_SLOTS` | number of pool slots; 1 by default, 3–4 recommended |
+| `AGENTBUS_WORKER_SLOTS` | executor slots; `0` = unlimited elastic pool (one one-shot slot per leased message), 1 by default, 3–4 recommended as a RAM guard |
 | `AGENTBUS_PER_SENDER_LEASES` | cap of concurrent leases per sender (0 = no cap) |
 | `AGENTBUS_ALLOWED_HOSTS` | allowed dashboard `Host` values, comma separated |
 | `AGENTBUS_REPOS` | directories the worker may run in, comma separated |
@@ -327,7 +334,8 @@ Variables (the full list is in `.env.example`):
 Worktrees, artifacts and the event log keep growing. A closed thread is one with no
 `queued`/`leased` messages. `make prune` keeps the last `KEEP` closed threads (by
 `updated_at`, 50 by default) and removes for the rest
-`~/.local/state/agentbus/worktrees/<thread>` via `git worktree remove --force`,
+`~/.local/state/agentbus/worktrees/<message_id>` via `git worktree remove --force`
+(and the legacy `worktrees/<thread>`),
 `artifacts/<message_id>` and `threads/<thread>.json`. Database rows are not touched.
 
 A worktree with unsaved work is skipped together with its artifacts and base file: a
@@ -335,11 +343,17 @@ dirty `git status` (`uncommitted changes: N files`; ignored files like `.venv/` 
 count) or a detached HEAD with commits missing from `master`/`main`. The thread branch
 keeps commits, so a normal HEAD needs no check.
 
+An orphaned worktree, whose `.git` file points to a git directory that no longer exists,
+cannot be inspected by git. It is kept unless `--remove-orphans` is passed, and is
+removed (with `shutil.rmtree`) only when its branch still exists and is merged into
+`master`/`main`.
+
 ```bash
 make prune PRUNE_ARGS=--dry-run   # plan only, including skipped dirty worktrees
 make prune KEEP=20                # remove the excess
 make prune PRUNE_ARGS=--delete-merged-branches  # also branches merged into master/main
 make prune PRUNE_ARGS=--force-dirty  # also remove worktrees with unsaved work
+make prune PRUNE_ARGS=--remove-orphans  # also orphaned worktrees with merged branches
 ```
 
 A branch is deleted only with `git branch -d`, that is, only when it is fully merged into
@@ -360,10 +374,10 @@ message, heartbeat.
 Types: `task`, `fix`, `question`, `note` (work); `result`, `verdict`, `ack` (replies).
 States: `queued → leased → done | failed | cancelled`.
 
-Leasing runs under a short advisory lock: one thread, one execution (a thread cannot have
-two `leased` messages), the sender with fewer current leases first, then the oldest
-messages. `AGENTBUS_PER_SENDER_LEASES` limits concurrent leases of one session. An
-expired lease returns to the queue on the next lease and `attempt` grows.
+Leasing runs under a short advisory lock: any queued message can be handed out, including
+several messages of the same thread. Fairness gives the sender with fewer current leases
+first, then the oldest message. `AGENTBUS_PER_SENDER_LEASES` limits concurrent leases of
+one session. An expired lease returns to the queue on the next lease and `attempt` grows.
 
 ## Security model
 

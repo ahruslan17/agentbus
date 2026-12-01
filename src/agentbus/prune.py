@@ -4,17 +4,25 @@ A thread is closed when it has no `queued` or `leased` messages: nothing can sta
 its worktree any more. The newest closed threads stay (`--keep`, default 50); for the
 rest this removes
 
-- `<state_dir>/worktrees/<thread>` via `git worktree remove --force`,
+- `<state_dir>/worktrees/<message_id>` (plus legacy `<state_dir>/worktrees/<thread>`)
+  via `git worktree remove --force`,
 - `<artifacts_dir>/<message_id>` for its messages,
-- `<state_dir>/threads/<thread>.json` (the thread base commit),
+- `<state_dir>/threads/<message_id>.json` (the worktree base commit; legacy
+  `<thread>.json` is removed too),
 
-and, with `--delete-merged-branches`, the branch `agentbus/<thread>` if it is fully
-merged into the repository's `master`/`main` (`git branch -d`, never `-D`).
+and, with `--delete-merged-branches`, the branches `agentbus/<thread>--<message>` and the
+legacy `agentbus/<thread>` if they are fully merged into the repository's `master`/`main`
+(`git branch -d`, never `-D`).
 
 A worktree with unsaved work is kept together with its artifacts and base file: its
 `git status` is not clean, or its HEAD is detached and not an ancestor of
 `master`/`main`. `--force-dirty` removes such worktrees anyway (as older versions
 did); in a dry run the ignored reasons are still printed.
+
+An orphaned worktree, whose `.git` file points to a git directory that no longer
+exists, cannot be inspected or removed with git. With `--remove-orphans` it is deleted
+with `shutil.rmtree`, but only when its branch still exists in the repository and is
+fully merged into `master`/`main`; otherwise it is kept with a warning.
 
 Rows in Postgres are never touched. `--dry-run` prints the same plan and does nothing.
 Repositories outside `AGENTBUS_REPOS` are skipped with a warning: the state directory
@@ -24,6 +32,7 @@ is ours, the repository may belong to another owner.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -75,6 +84,7 @@ class ThreadRecord:
 @dataclass
 class Plan:
     worktrees: list[tuple[Path, Path]] = field(default_factory=list)  # (repo, path)
+    orphans: list[Path] = field(default_factory=list)
     artifact_dirs: list[Path] = field(default_factory=list)
     base_files: list[Path] = field(default_factory=list)
     branches: list[tuple[Path, str]] = field(default_factory=list)  # (repo, branch)
@@ -182,55 +192,182 @@ def _dirty_reason(worktree: Path) -> str | None:
     return None
 
 
+def _orphan_repo(worktree: Path) -> Path | None:
+    """The repository an orphaned worktree belongs to, or `None`.
+
+    A worktree is orphaned when its `.git` file points to a git directory that no
+    longer exists; git can neither inspect nor remove such a worktree.
+    """
+    gitfile = worktree / ".git"
+    try:
+        text = gitfile.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    target = Path(text.split(":", 1)[1].strip())
+    if not target.is_absolute():
+        target = (worktree / target).resolve()
+    if target.exists():
+        return None
+    try:
+        return target.parents[2]  # <repo>/.git/worktrees/<id> -> <repo>
+    except IndexError:
+        return None
+
+
+def _base_branch(settings: PruneSettings, thread_id: str, message_id: str) -> str | None:
+    """The branch recorded for a worktree's base file, when there is one."""
+    for name in (f"{message_id}.json", f"{thread_id}.json"):
+        path = settings.state_dir / "threads" / name
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        branch = data.get("branch")
+        if isinstance(branch, str) and branch:
+            return branch
+    return None
+
+
+def _merged_orphan_repo(
+    settings: PruneSettings, record: ThreadRecord, message_id: str, worktree: Path
+) -> Path | None:
+    """The repository if an orphaned worktree's branch is merged there, else `None`."""
+    orphan_repo = _orphan_repo(worktree)
+    if orphan_repo is None:
+        return None
+    repo = _allowed_repo(settings, str(orphan_repo))
+    if repo is None:
+        return None
+    candidates: list[str] = []
+    branch = _base_branch(settings, record.id, message_id)
+    if branch:
+        candidates.append(branch)
+    candidates += [f"agentbus/{record.id}--{message_id}", f"agentbus/{record.id}"]
+    for candidate in dict.fromkeys(candidates):
+        if _branch_exists(repo, candidate) and _merged(repo, candidate):
+            return repo
+    return None
+
+
+def _plan_worktree(
+    plan: Plan,
+    settings: PruneSettings,
+    record: ThreadRecord,
+    worktree: Path,
+    *,
+    repo: Path | None,
+    message_id: str,
+    force_dirty: bool,
+    remove_orphans: bool,
+    dry_run: bool,
+) -> bool:
+    """Append one worktree to the plan; return True when it holds unsaved work."""
+    if repo is None:
+        reason = (
+            "threads.repo is empty"
+            if not record.repo
+            else f"repo outside AGENTBUS_REPOS: {record.repo}"
+        )
+        plan.skipped.append(f"worktree {worktree}: {reason}")
+        return True
+
+    if _orphan_repo(worktree) is not None:
+        if not remove_orphans:
+            plan.skipped.append(
+                f"worktree {worktree}: orphaned git metadata (use --remove-orphans)"
+            )
+            return True
+        if _merged_orphan_repo(settings, record, message_id, worktree) is None:
+            plan.skipped.append(
+                f"worktree {worktree}: orphaned git metadata, branch not merged into master/main"
+            )
+            return True
+        plan.orphans.append(worktree)
+        return False
+
+    # The check is off with --force-dirty, but a dry run still reports it.
+    reason = _dirty_reason(worktree) if dry_run or not force_dirty else None
+    if reason and not force_dirty:
+        plan.dirty.append((worktree, reason))
+        plan.skipped.append(f"worktree {worktree}: {reason}")
+        return True
+    if reason and dry_run:
+        plan.skipped.append(f"worktree {worktree}: {reason} (ignored by --force-dirty)")
+    plan.worktrees.append((repo, worktree))
+    return False
+
+
 def build_plan(
     settings: PruneSettings,
     records: list[ThreadRecord],
     *,
     delete_merged_branches: bool,
     force_dirty: bool = False,
+    remove_orphans: bool = False,
     dry_run: bool = False,
 ) -> Plan:
     plan = Plan()
     for record in records:
         repo = _allowed_repo(settings, record.repo)
-        worktree = settings.state_dir / "worktrees" / record.id
-        if worktree.exists():
-            if repo is None:
-                reason = (
-                    "threads.repo is empty"
-                    if not record.repo
-                    else f"repo outside AGENTBUS_REPOS: {record.repo}"
-                )
-                plan.skipped.append(f"worktree {worktree}: {reason}")
-            else:
-                # The check is off with --force-dirty, but a dry run still reports it.
-                reason = _dirty_reason(worktree) if dry_run or not force_dirty else None
-                if reason and not force_dirty:
-                    plan.dirty.append((worktree, reason))
-                    plan.skipped.append(f"worktree {worktree}: {reason}")
-                    # Artifacts and the base commit are the only other ways back.
-                    continue
-                if reason and dry_run:
-                    plan.skipped.append(f"worktree {worktree}: {reason} (ignored by --force-dirty)")
-                plan.worktrees.append((repo, worktree))
+        legacy_worktree = settings.state_dir / "worktrees" / record.id
+        keep_artifacts = False
+        if legacy_worktree.exists():
+            keep_artifacts = _plan_worktree(
+                plan,
+                settings,
+                record,
+                legacy_worktree,
+                repo=repo,
+                message_id=record.id,
+                force_dirty=force_dirty,
+                remove_orphans=remove_orphans,
+                dry_run=dry_run,
+            )
 
         for message_id in record.message_ids:
+            dirty = keep_artifacts
+            worktree = settings.state_dir / "worktrees" / message_id
+            if worktree.exists():
+                dirty = (
+                    _plan_worktree(
+                        plan,
+                        settings,
+                        record,
+                        worktree,
+                        repo=repo,
+                        message_id=message_id,
+                        force_dirty=force_dirty,
+                        remove_orphans=remove_orphans,
+                        dry_run=dry_run,
+                    )
+                    or dirty
+                )
+
             artifacts = settings.artifacts_dir / message_id
-            if artifacts.is_dir():
+            if artifacts.is_dir() and not dirty:
                 plan.artifact_dirs.append(artifacts)
 
-        base = settings.state_dir / "threads" / f"{record.id}.json"
-        if base.is_file():
-            plan.base_files.append(base)
+            base = settings.state_dir / "threads" / f"{message_id}.json"
+            if base.is_file() and not dirty:
+                plan.base_files.append(base)
+
+        if not keep_artifacts:
+            base = settings.state_dir / "threads" / f"{record.id}.json"
+            if base.is_file():
+                plan.base_files.append(base)
 
         if delete_merged_branches and repo is not None:
-            branch = f"agentbus/{record.id}"
-            if not _branch_exists(repo, branch):
-                continue
-            if _merged(repo, branch):
-                plan.branches.append((repo, branch))
-            else:
-                plan.skipped.append(f"branch {branch} in {repo}: not merged into master/main")
+            candidates = [f"agentbus/{record.id}"]
+            candidates += [f"agentbus/{record.id}--{mid}" for mid in record.message_ids]
+            for branch in candidates:
+                if not _branch_exists(repo, branch):
+                    continue
+                if _merged(repo, branch):
+                    plan.branches.append((repo, branch))
+                else:
+                    plan.skipped.append(f"branch {branch} in {repo}: not merged into master/main")
     return plan
 
 
@@ -253,6 +390,14 @@ def _remove_tree(path: Path, *, dry_run: bool) -> None:
         return
     shutil.rmtree(path)
     print(f"removed artifacts {path}")
+
+
+def _remove_orphan(path: Path, *, dry_run: bool) -> None:
+    if dry_run:
+        print(f"would remove orphaned worktree {path}")
+        return
+    shutil.rmtree(path)
+    print(f"removed orphaned worktree {path}")
 
 
 def _remove_file(path: Path, *, dry_run: bool) -> None:
@@ -281,6 +426,11 @@ def apply_plan(plan: Plan, *, dry_run: bool) -> None:
             _remove_worktree(repo, path, dry_run=dry_run)
         except (RuntimeError, OSError) as exc:
             plan.failures.append(f"worktree {path}: {exc}")
+    for path in plan.orphans:
+        try:
+            _remove_orphan(path, dry_run=dry_run)
+        except OSError as exc:
+            plan.failures.append(f"orphaned worktree {path}: {exc}")
     for path in plan.artifact_dirs:
         try:
             _remove_tree(path, dry_run=dry_run)
@@ -305,6 +455,7 @@ def run(
     dry_run: bool = False,
     delete_merged_branches: bool = False,
     force_dirty: bool = False,
+    remove_orphans: bool = False,
 ) -> Plan:
     with store.connect(settings.database_url) as conn:
         records = closed_threads(conn)
@@ -318,6 +469,7 @@ def run(
         selected,
         delete_merged_branches=delete_merged_branches,
         force_dirty=force_dirty,
+        remove_orphans=remove_orphans,
         dry_run=dry_run,
     )
     apply_plan(plan, dry_run=dry_run)
@@ -346,6 +498,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="remove worktrees with uncommitted changes or an unmerged detached HEAD",
     )
+    parser.add_argument(
+        "--remove-orphans",
+        action="store_true",
+        help="remove worktrees whose git metadata is gone, if their branch is merged",
+    )
     args = parser.parse_args(argv)
     if args.keep < 0:
         parser.error("--keep must be 0 or more")
@@ -356,6 +513,7 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         delete_merged_branches=args.delete_merged_branches,
         force_dirty=args.force_dirty,
+        remove_orphans=args.remove_orphans,
     )
     return 1 if plan.failures else 0
 

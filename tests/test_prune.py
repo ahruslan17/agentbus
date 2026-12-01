@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -317,3 +318,85 @@ def test_detached_head_kept_only_when_unmerged(clean, repo, prune_settings):
     assert (prune_settings.artifacts_dir / unmerged_message).is_dir()
     assert (prune_settings.state_dir / "threads" / f"{unmerged_id}.json").is_file()
     assert any("detached HEAD with unmerged commits" in warning for warning in plan.skipped)
+
+
+def orphan_worktree(
+    repo: Path, settings: prune.PruneSettings, thread_id: str, *, merged: bool
+) -> Path:
+    """A worktree whose git metadata is gone, as after the repository's .git was recreated."""
+    path = add_worktree(repo, settings, thread_id, commit_file=True)
+    if merged:
+        git(
+            repo,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "merge",
+            "--no-ff",
+            "-q",
+            "-m",
+            f"merge {thread_id}",
+            f"agentbus/{thread_id}",
+        )
+    shutil.rmtree(repo / ".git" / "worktrees" / thread_id)
+    return path
+
+
+def test_orphan_kept_without_flag(clean, repo, prune_settings):
+    with store.connect(TEST_URL) as conn:
+        thread_id, message_id = closed_thread(conn, repo)
+    worktree = orphan_worktree(repo, prune_settings, thread_id, merged=True)
+    add_files(prune_settings, thread_id, message_id)
+
+    plan = prune.run(prune_settings, keep=0)
+
+    assert plan.failures == []
+    assert worktree.exists()
+    assert (prune_settings.artifacts_dir / message_id).is_dir()
+    assert (prune_settings.state_dir / "threads" / f"{thread_id}.json").is_file()
+    assert any("orphaned git metadata (use --remove-orphans)" in w for w in plan.skipped)
+
+
+def test_orphan_removed_when_branch_merged(clean, repo, prune_settings):
+    with store.connect(TEST_URL) as conn:
+        thread_id, message_id = closed_thread(conn, repo)
+    worktree = orphan_worktree(repo, prune_settings, thread_id, merged=True)
+    add_files(prune_settings, thread_id, message_id)
+
+    plan = prune.run(prune_settings, keep=0, remove_orphans=True)
+
+    assert plan.failures == []
+    assert not worktree.exists()
+    assert not (prune_settings.artifacts_dir / message_id).exists()
+    assert not (prune_settings.state_dir / "threads" / f"{thread_id}.json").exists()
+    assert plan.orphans == [worktree]
+
+
+def test_orphan_kept_when_branch_unmerged(clean, repo, prune_settings):
+    with store.connect(TEST_URL) as conn:
+        thread_id, message_id = closed_thread(conn, repo)
+    worktree = orphan_worktree(repo, prune_settings, thread_id, merged=False)
+    add_files(prune_settings, thread_id, message_id)
+
+    plan = prune.run(prune_settings, keep=0, remove_orphans=True)
+
+    assert plan.failures == []
+    assert worktree.exists()
+    assert (prune_settings.artifacts_dir / message_id).is_dir()
+    assert (prune_settings.state_dir / "threads" / f"{thread_id}.json").is_file()
+    assert any("branch not merged into master/main" in w for w in plan.skipped)
+
+
+def test_orphan_dry_run_deletes_nothing(clean, repo, prune_settings):
+    with store.connect(TEST_URL) as conn:
+        thread_id, message_id = closed_thread(conn, repo)
+    worktree = orphan_worktree(repo, prune_settings, thread_id, merged=True)
+    add_files(prune_settings, thread_id, message_id)
+
+    plan = prune.run(prune_settings, keep=0, remove_orphans=True, dry_run=True)
+
+    assert plan.orphans == [worktree]
+    assert worktree.exists()
+    assert (prune_settings.artifacts_dir / message_id).is_dir()
+    assert (prune_settings.state_dir / "threads" / f"{thread_id}.json").is_file()
