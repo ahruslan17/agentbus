@@ -205,14 +205,13 @@ def test_two_slots_run_two_threads_of_one_repo_in_parallel(
     assert max(starts) < min(ends), "the two runs should overlap"
 
     for message in (first, second):
-        worktree = tmp_path / "state" / "worktrees" / message["id"]
+        worktree = tmp_path / "state" / "worktrees" / message["thread_id"]
         assert (worktree / "FAKE_OUTPUT").exists()
 
 
-def test_two_slots_run_two_messages_of_one_thread_in_parallel(
-    tmp_path: Path, repo: Path, client: TestClient, fake_opencode: Path, monkeypatch
+def test_two_slots_do_not_run_two_messages_of_one_thread(
+    tmp_path: Path, repo: Path, client: TestClient, fake_opencode: Path
 ) -> None:
-    monkeypatch.setenv("FAKE_SLEEP", "1")
     settings = worker_settings(tmp_path, repo, slots=2)
     stop = threading.Event()
     task = send(client, repo=str(repo), body="work")
@@ -228,11 +227,10 @@ def test_two_slots_run_two_messages_of_one_thread_in_parallel(
 
     starts, ends = journal_times(tmp_path)
     assert len(starts) == 2 and len(ends) == 2
-    assert max(starts) < min(ends), "messages of one thread must run in parallel"
+    assert ends[0] <= starts[1], "messages of one thread must not overlap"
 
-    worktrees = {tmp_path / "state" / "worktrees" / message["id"] for message in (task, note)}
-    assert all(worktree.is_dir() for worktree in worktrees)
-    assert len({result_of(client, message)["meta"]["branch"] for message in (task, note)}) == 2
+    worktree = tmp_path / "state" / "worktrees" / task["thread_id"]
+    assert (worktree / "FAKE_OUTPUT").exists()
 
 
 def test_one_slot_keeps_the_default_sequential_behaviour(
@@ -267,6 +265,13 @@ def test_unlimited_pool_runs_every_task_in_parallel(
 
     pool = run_dynamic(settings, stop, http=client)
     try:
+        wait_for_starts(tmp_path, 4)
+        busy = {
+            row["id"]
+            for row in client.get("/v1/workers").json()["workers"]
+            if row["state"] == "busy"
+        }
+        assert len(busy) == 4
         for task in tasks:
             wait_for_result(client, task)
     finally:
@@ -277,12 +282,8 @@ def test_unlimited_pool_runs_every_task_in_parallel(
     assert len(starts) == 4 and len(ends) == 4
     assert max(starts) < min(ends), "all four tasks should overlap"
 
-    owners = {
-        row["id"]
-        for row in client.get("/v1/workers").json()["workers"]
-        if row["id"].startswith("local-opencode#")
-    }
-    assert len(owners) == 4
+    workers = client.get("/v1/workers").json()["workers"]
+    assert [row for row in workers if row["id"] != "local-opencode#pool"] == []
 
 
 def test_unlimited_pool_stop_finishes_running_task_and_queues_late(
@@ -468,6 +469,7 @@ SCRIPTED_OPENCODE = """#!__PYTHON__
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -475,6 +477,12 @@ journal = os.environ.get("FAKE_JOURNAL")
 if journal:
     with open(journal, "a", encoding="utf-8") as sink:
         sink.write(f"start {time.time()} {Path.cwd()}\\n")
+        sink.flush()
+
+argv_file = os.environ.get("FAKE_ARGV_FILE")
+if argv_file:
+    with open(argv_file, "a", encoding="utf-8") as sink:
+        sink.write(json.dumps(sys.argv[1:]) + "\\n")
         sink.flush()
 
 for line in os.environ.get("FAKE_FIRST_LINES", "").splitlines():
@@ -487,6 +495,8 @@ for name, content in json.loads(os.environ.get("FAKE_FILES", "{}")).items():
     path = cwd / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+time.sleep(float(os.environ.get("FAKE_SLEEP_AFTER_FILES", "0")))
 
 message = os.environ.get("FAKE_GIT_COMMIT")
 if message:
@@ -571,7 +581,7 @@ def test_task_makes_one_commit_and_accumulated_patch(
     base = git(repo, "rev-parse", "HEAD")
 
     message, result, artifacts = run_one(settings, client, repo=str(repo), meta={"ticket": "T4b.1"})
-    worktree = tmp_path / "state" / "worktrees" / message["id"]
+    worktree = tmp_path / "state" / "worktrees" / message["thread_id"]
 
     assert git(worktree, "rev-list", "--count", f"{base}..HEAD") == "1"
     assert (
@@ -587,11 +597,12 @@ def test_task_makes_one_commit_and_accumulated_patch(
     assert meta["head_commit"] == git(worktree, "rev-parse", "HEAD")
 
 
-def test_fix_in_same_thread_gets_its_own_worktree_and_patch(
+def test_fix_in_same_thread_keeps_worktree_and_accumulated_patch(
     tmp_path: Path, repo: Path, client: TestClient, scripted_opencode
 ) -> None:
     scripted_opencode(FAKE_FILES=json.dumps({"note.txt": "one\n"}))
     settings = worker_settings(tmp_path, repo)
+    base = git(repo, "rev-parse", "HEAD")
     stop = threading.Event()
     threads = run_slots(settings, stop, http=client)
     try:
@@ -610,26 +621,162 @@ def test_fix_in_same_thread_gets_its_own_worktree_and_patch(
         stop.set()
         join_all(threads)
 
-    first_worktree = tmp_path / "state" / "worktrees" / first["id"]
-    second_worktree = tmp_path / "state" / "worktrees" / second["id"]
-    assert first_worktree != second_worktree
-    assert (first_worktree / "note.txt").is_file()
-    assert not (first_worktree / "other.txt").exists()
-    assert (second_worktree / "other.txt").is_file()
-    assert not (second_worktree / "note.txt").exists()
+    worktree = tmp_path / "state" / "worktrees" / first["thread_id"]
+    assert git(worktree, "rev-list", "--count", f"{base}..HEAD") == "2"
+    assert git(worktree, "rev-parse", "--abbrev-ref", "HEAD") == f"agentbus/{first['thread_id']}"
+    assert (worktree / "note.txt").is_file()
+    assert (worktree / "other.txt").is_file()
 
     first_result = result_of(client, first)
     second_result = result_of(client, second)
     first_artifacts = artifacts_of(settings, first_result)
     second_artifacts = artifacts_of(settings, second_result)
-    assert first_result["meta"]["branch"] != second_result["meta"]["branch"]
+
+    full = (second_artifacts / "patch.diff").read_text(encoding="utf-8")
+    attempt = (second_artifacts / "attempt.diff").read_text(encoding="utf-8")
+    assert "note.txt" in full and "other.txt" in full
+    assert "other.txt" in attempt and "note.txt" not in attempt
+    assert second_result["meta"]["files_changed"] == ["note.txt", "other.txt"]
+    assert second_result["meta"]["attempt_files_changed"] == ["other.txt"]
 
     first_patch = (first_artifacts / "patch.diff").read_text(encoding="utf-8")
-    second_patch = (second_artifacts / "patch.diff").read_text(encoding="utf-8")
     assert "note.txt" in first_patch and "other.txt" not in first_patch
-    assert "other.txt" in second_patch and "note.txt" not in second_patch
-    assert first_result["meta"]["files_changed"] == ["note.txt"]
-    assert second_result["meta"]["files_changed"] == ["other.txt"]
+    assert first_result["meta"]["attempt_files_changed"] == ["note.txt"]
+
+
+def reply_verdict(client: TestClient, result: dict, body: str = "please continue") -> dict:
+    response = client.post(
+        f"/v1/messages/{result['id']}/reply",
+        json={
+            "sender": "cage-claude",
+            "kind": "verdict",
+            "body": body,
+            "meta": {"decision": "rework"},
+        },
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_verdict_reuses_thread_worktree_branch_and_session(
+    tmp_path: Path, repo: Path, client: TestClient, scripted_opencode
+) -> None:
+    argv_file = tmp_path / "argv.jsonl"
+    session_event = json.dumps(
+        {
+            "type": "text",
+            "sessionID": "ses_first",
+            "part": {"time": {"end": 1}, "text": "done"},
+        }
+    )
+    scripted_opencode(
+        FAKE_FILES=json.dumps({"note.txt": "one\n"}),
+        FAKE_EVENTS=session_event,
+        FAKE_ARGV_FILE=str(argv_file),
+    )
+    settings = worker_settings(tmp_path, repo)
+    base = git(repo, "rev-parse", "HEAD")
+    stop = threading.Event()
+    threads = run_slots(settings, stop, http=client)
+    try:
+        task = send(client, repo=str(repo), body="first")
+        wait_for_result(client, task)
+        first_result = result_of(client, task)
+        assert first_result["meta"]["session_id"] == "ses_first"
+
+        scripted_opencode(FAKE_FILES=json.dumps({"fix.txt": "two\n"}))
+        verdict = reply_verdict(client, first_result)
+        wait_for_result(client, verdict)
+    finally:
+        stop.set()
+        join_all(threads)
+
+    second_result = result_of(client, verdict)
+    worktree = tmp_path / "state" / "worktrees" / task["thread_id"]
+    assert first_result["meta"]["worktree"] == str(worktree)
+    assert second_result["meta"]["worktree"] == str(worktree)
+    assert second_result["meta"]["branch"] == f"agentbus/{task['thread_id']}"
+    assert second_result["meta"]["base_commit"] == first_result["meta"]["base_commit"]
+    assert git(worktree, "rev-list", "--count", f"{base}..HEAD") == "2"
+    assert (worktree / "note.txt").is_file()
+    assert (worktree / "fix.txt").is_file()
+
+    commands = [json.loads(line) for line in argv_file.read_text(encoding="utf-8").splitlines()]
+    assert len(commands) == 2
+    assert "--session" not in commands[0]
+    assert commands[1][commands[1].index("--session") + 1] == "ses_first"
+
+    attempt = (artifacts_of(settings, second_result) / "attempt.diff").read_text(encoding="utf-8")
+    assert "fix.txt" in attempt and "note.txt" not in attempt
+
+
+def test_timeout_commits_the_attempt_for_the_next_verdict(
+    tmp_path: Path, repo: Path, client: TestClient, scripted_opencode
+) -> None:
+    scripted_opencode(
+        FAKE_SLEEP="0",
+        FAKE_SLEEP_AFTER_FILES="5",
+        FAKE_FILES=json.dumps({"partial.txt": "one\n"}),
+    )
+    settings = worker_settings(tmp_path, repo, timeout=1)
+    stop = threading.Event()
+    threads = run_slots(settings, stop, http=client)
+    try:
+        task = send(client, repo=str(repo), body="slow")
+        wait_for_result(client, task)
+        first_result = result_of(client, task)
+        assert first_result["meta"]["timeout"] is True
+
+        scripted_opencode(
+            FAKE_SLEEP_AFTER_FILES="0",
+            FAKE_FILES=json.dumps({"after.txt": "two\n"}),
+        )
+        verdict = reply_verdict(client, first_result)
+        wait_for_result(client, verdict)
+    finally:
+        stop.set()
+        join_all(threads)
+
+    second_result = result_of(client, verdict)
+    worktree = tmp_path / "state" / "worktrees" / task["thread_id"]
+    assert (worktree / "partial.txt").is_file()
+    assert (worktree / "after.txt").is_file()
+    assert "attempt 1 (timeout)" in git(worktree, "log", "--format=%s")
+
+    attempt = (artifacts_of(settings, second_result) / "attempt.diff").read_text(encoding="utf-8")
+    assert "after.txt" in attempt and "partial.txt" not in attempt
+
+
+def test_isolate_opt_in_gets_its_own_worktree(
+    tmp_path: Path, repo: Path, client: TestClient, scripted_opencode
+) -> None:
+    scripted_opencode(FAKE_FILES=json.dumps({"note.txt": "one\n"}))
+    settings = worker_settings(tmp_path, repo)
+    stop = threading.Event()
+    threads = run_slots(settings, stop, http=client)
+    try:
+        first = send(client, repo=str(repo), body="first")
+        wait_for_result(client, first)
+        scripted_opencode(FAKE_FILES=json.dumps({"other.txt": "two\n"}))
+        isolated = send(
+            client,
+            kind="fix",
+            repo=str(repo),
+            thread_id=first["thread_id"],
+            meta={"isolate": True},
+            body="separate",
+        )
+        wait_for_result(client, isolated)
+    finally:
+        stop.set()
+        join_all(threads)
+
+    worktree = tmp_path / "state" / "worktrees" / isolated["id"]
+    assert (worktree / "other.txt").is_file()
+    assert not (worktree / "note.txt").exists()
+    result = result_of(client, isolated)
+    assert result["meta"]["branch"] == f"agentbus/{isolated['id']}"
+    assert result["meta"]["files_changed"] == ["other.txt"]
 
 
 def test_no_worktree_task_runs_in_repo_without_worker_commit(
@@ -703,7 +850,7 @@ def test_executor_commits_are_kept_and_included_in_patch(
     base = git(repo, "rev-parse", "HEAD")
 
     message, result, artifacts = run_one(settings, client, repo=str(repo))
-    worktree = tmp_path / "state" / "worktrees" / message["id"]
+    worktree = tmp_path / "state" / "worktrees" / message["thread_id"]
 
     assert git(worktree, "rev-list", "--count", f"{base}..HEAD") == "1"
     assert git(worktree, "log", "-1", "--format=%an <%ae>") == "executor <executor@test>"
@@ -723,7 +870,7 @@ def test_empty_attempt_makes_no_commit_and_zero_patch(
     base = git(repo, "rev-parse", "HEAD")
 
     message, result, artifacts = run_one(settings, client, repo=str(repo))
-    worktree = tmp_path / "state" / "worktrees" / message["id"]
+    worktree = tmp_path / "state" / "worktrees" / message["thread_id"]
 
     assert git(worktree, "rev-list", "--count", f"{base}..HEAD") == "0"
     assert (artifacts / "patch.diff").read_text(encoding="utf-8") == ""
@@ -832,14 +979,14 @@ def test_thread_without_base_file_falls_back_to_merge_base(
     base = git(repo, "rev-parse", "HEAD")
     message = send(client, repo=str(repo), body="old thread")
 
-    worktree = tmp_path / "state" / "worktrees" / message["id"]
+    worktree = tmp_path / "state" / "worktrees" / message["thread_id"]
     worktree.parent.mkdir(parents=True, exist_ok=True)
     git(
         repo,
         "worktree",
         "add",
         "-b",
-        f"agentbus/{message['thread_id']}--{message['id']}",
+        f"agentbus/{message['thread_id']}",
         str(worktree),
     )
     (worktree / "legacy.txt").write_text("legacy\n", encoding="utf-8")
@@ -854,7 +1001,7 @@ def test_thread_without_base_file_falls_back_to_merge_base(
         "-qm",
         "legacy change",
     )
-    base_file = tmp_path / "state" / "threads" / f"{message['id']}.json"
+    base_file = tmp_path / "state" / "threads" / f"{message['thread_id']}.json"
     assert not base_file.exists()
 
     stop = threading.Event()

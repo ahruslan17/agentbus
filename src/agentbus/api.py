@@ -202,6 +202,14 @@ def create_app(
         with store.connect(current_settings().database_url) as conn:
             return store.upsert_worker(conn, id=worker_id, **payload.model_dump())
 
+    @app.delete("/v1/workers/{worker_id}", dependencies=[guard], status_code=204)
+    def delete_worker(
+        worker_id: Annotated[str, PathParam(max_length=64, pattern=WORKER_ID_PATTERN)],
+    ) -> Response:
+        with store.connect(current_settings().database_url) as conn:
+            store.delete_worker(conn, worker_id=worker_id)
+        return Response(status_code=204)
+
     @app.get("/v1/workers", dependencies=[guard])
     def workers() -> dict[str, Any]:
         with store.connect(current_settings().database_url) as conn:

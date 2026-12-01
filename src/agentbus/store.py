@@ -224,9 +224,10 @@ def lease_message(
     """Atomically hand one queued message for `agent` to it.
 
     The whole lease (reap, pick, update) runs in the caller's transaction under
-    `LEASE_LOCK_KEY`, so the lock lives until the transaction commits. Any queued
-    message can be leased: messages of one thread may run in parallel because every
-    message gets its own worktree. Among the rest, the sender with the fewest current
+    `LEASE_LOCK_KEY`, so the lock lives until the transaction commits. A message is only
+    handed out if nothing else in its thread is leased: one thread means one worktree,
+    one branch and one OpenCode session, so two running messages of a thread would
+    overwrite each other's work. Among the rest, the sender with the fewest current
     leases for this recipient goes first, then the oldest message.
     `per_sender_limit > 0` caps how many messages of one sender may be leased to this
     recipient at once.
@@ -260,6 +261,11 @@ def lease_message(
              where m.recipient = %(agent)s
                and m.state = 'queued'
                {kind_filter}
+               and (m.thread_id is null
+                    or not exists (select 1
+                                     from messages busy
+                                    where busy.thread_id = m.thread_id
+                                      and busy.state = 'leased'))
         )
         update messages
            set state = 'leased',
@@ -486,6 +492,12 @@ def list_workers(conn: psycopg.Connection, *, lease_ttl_seconds: int) -> list[di
     ).fetchall()
 
 
+def delete_worker(conn: psycopg.Connection, *, worker_id: str) -> bool:
+    """Forget one slot. One-shot pool slots remove themselves when their task ends."""
+    row = conn.execute("delete from workers where id = %s returning id", (worker_id,)).fetchone()
+    return row is not None
+
+
 # --- dashboard reads -------------------------------------------------------------
 
 
@@ -528,6 +540,11 @@ def overview(conn: psycopg.Connection, *, lease_ttl_seconds: int) -> dict[str, A
 _PENDING_FIELDS = """
     m.id, m.thread_id, m.kind, m.meta->>'ticket' as ticket, m.state, m.attempt,
     m.lease_owner, m.lease_until, m.created_at, m.updated_at,
+    (select e.at
+       from events e
+      where e.message_id = m.id and e.kind = 'leased'
+      order by e.id desc
+      limit 1) as lease_started_at,
     (select r.id
        from messages r
       where r.kind = 'result' and r.parent_id = m.id

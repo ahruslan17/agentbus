@@ -576,19 +576,73 @@ def test_status_prints_freshness_slots_and_messages(tmp_path: Path) -> None:
     assert lines[0].endswith("s ago")
     assert "local-opencode#0 busy m_task [T11]" in result.stdout
     assert "local-opencode#1 idle" in result.stdout
+    assert "slots: 1 busy, 1 idle" in result.stdout
     assert "m_task [T11] leased by local-opencode#0, attempt 1" in result.stdout
     assert "m_next queued, ~2nd in line" in result.stdout
     assert "m_old [T11] done → result m_result" in result.stdout
 
 
-def test_status_marks_a_stale_slot(tmp_path: Path) -> None:
+def test_status_hides_finished_slots_and_counts_them(tmp_path: Path) -> None:
     box = make_mailbox(tmp_path / "box")
-    write_status(box, status_payload(workers=[slot_item(stale=True)]))
+    write_status(
+        box,
+        status_payload(
+            workers=[
+                slot_item(),
+                slot_item(id="local-opencode#1", state="stopped", message_id=None),
+                slot_item(id="local-opencode#2", stale=True, message_id=None),
+            ]
+        ),
+    )
 
     result = run_cb(["status"], env={"AGENTBUS_SHARE": str(box)})
 
     assert result.returncode == 0, result.stderr
-    assert "local-opencode#0 stale" in result.stdout
+    assert "slots: 1 busy, 0 idle, 2 finished" in result.stdout
+    assert "local-opencode#0 busy" in result.stdout
+    assert "local-opencode#1" not in result.stdout
+    assert "local-opencode#2" not in result.stdout
+
+
+def test_status_reports_an_elastic_pool(tmp_path: Path) -> None:
+    box = make_mailbox(tmp_path / "box")
+    write_status(
+        box,
+        status_payload(
+            workers=[
+                slot_item(
+                    id="local-opencode#pool",
+                    state="idle",
+                    message_id=None,
+                    ticket=None,
+                    thread_id=None,
+                )
+            ]
+        ),
+    )
+
+    result = run_cb(["status"], env={"AGENTBUS_SHARE": str(box)})
+
+    assert result.returncode == 0, result.stderr
+    assert "slots: 0 busy, 0 idle, elastic pool, no cap" in result.stdout
+    assert "local-opencode#pool" not in result.stdout
+
+
+def test_status_warns_about_a_lease_over_forty_minutes(tmp_path: Path) -> None:
+    box = make_mailbox(tmp_path / "box")
+    started = utc_iso(-2500)
+    write_status(
+        box,
+        status_payload(
+            pending=[message_item(lease_started_at=started)],
+            events=[{"kind": "leased", "message_id": "m_task", "at": started}],
+        ),
+    )
+
+    result = run_cb(["status"], env={"AGENTBUS_SHARE": str(box)})
+
+    assert result.returncode == 0, result.stderr
+    assert "over 40m, likely stuck" in result.stdout
 
 
 def test_status_is_stale_for_an_old_file(tmp_path: Path) -> None:

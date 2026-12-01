@@ -4,7 +4,8 @@ The worker owns no state beyond scratch files. Everything it learns and produces
 back through the HTTP API, so the queue stays the single source of truth.
 
 One thread == one git worktree == one branch == one OpenCode session, so a review loop
-(task → result → verdict → fix) keeps its context.
+(task → result → verdict → fix) keeps its context. `meta.isolate=true` opts a single
+message out of that thread state and gives it a private worktree, branch and session.
 """
 
 from __future__ import annotations
@@ -111,6 +112,12 @@ class Client:
     def release(self, message_id: str, owner: str) -> None:
         response = self.http.post(f"/v1/messages/{message_id}/release", json={"owner": owner})
         response.raise_for_status()
+
+    def remove_worker(self, owner: str) -> None:
+        """Forget a finished one-shot slot; 404 means it is already gone."""
+        response = self.http.delete(f"/v1/workers/{quote(owner, safe='')}")
+        if response.status_code not in (200, 204, 404):
+            response.raise_for_status()
 
 
 class Heartbeat:
@@ -284,11 +291,16 @@ def _existing_worktree(
 def prepare_worktree(
     settings: WorkerSettings, message: dict[str, Any], repo: Path
 ) -> tuple[Path, str, str]:
-    """One worktree per message: parallel tasks of one thread stay isolated."""
+    """One worktree per thread: fixes land on the same branch the task created.
+
+    A verdict is a new message of the same thread, so it opens `worktrees/<thread>`
+    again and continues from the commits of the previous attempt. `meta.isolate=true`
+    opts one message out and gives it `worktrees/<message>` with its own branch.
+    """
     meta = message.get("meta") or {}
-    key = str(message["id"])
-    thread_key = str(message.get("thread_id") or key)
-    branch = f"agentbus/{thread_key}--{key}"
+    isolated = bool(meta.get("isolate"))
+    key = str(message["id"]) if isolated else str(message.get("thread_id") or message["id"])
+    branch = f"agentbus/{key}"
     base_ref = meta.get("base_ref")
 
     if meta.get("worktree"):
@@ -516,7 +528,9 @@ def _author_parts(raw: str) -> tuple[str, str]:
     return name.strip(), email
 
 
-def commit_attempt(settings: WorkerSettings, worktree: Path, message: dict[str, Any]) -> bool:
+def commit_attempt(
+    settings: WorkerSettings, worktree: Path, message: dict[str, Any], *, timeout: bool = False
+) -> bool:
     """Commit whatever the executor left uncommitted; never rewrite its own commits."""
     _git(worktree, "add", "-A")
     if not _git(worktree, "diff", "--cached", "--name-only").strip():
@@ -525,6 +539,9 @@ def commit_attempt(settings: WorkerSettings, worktree: Path, message: dict[str, 
     label = meta.get("ticket") or message.get("thread_id") or message["id"]
     attempt = message.get("attempt")
     name, email = _author_parts(settings.commit_author)
+    subject = f"agentbus: {label} attempt {attempt}"
+    if timeout:
+        subject += " (timeout)"
     _git(
         worktree,
         "-c",
@@ -534,7 +551,7 @@ def commit_attempt(settings: WorkerSettings, worktree: Path, message: dict[str, 
         "commit",
         "--no-verify",
         "-m",
-        f"agentbus: {label} attempt {attempt}",
+        subject,
     )
     return True
 
@@ -608,11 +625,14 @@ def handle(
     branch = ""
     base_commit = ""
     head_before = ""
+    session_id: str | None = None
     if repo is not None and not _worktree_disabled(meta):
         with repo_lock(settings, repo, "worktree"):
             worktree, branch, base_commit = prepare_worktree(settings, message, repo)
         head_before = _git(worktree, "rev-parse", "HEAD").strip()
         cwd = worktree
+        if not meta.get("isolate"):
+            session_id = thread.get("session_id")
     elif repo is not None or meta.get("cwd"):
         live_cwd = _allowed_dir(settings, meta.get("cwd") or repo)
         if not live_cwd.is_dir():
@@ -623,9 +643,9 @@ def handle(
             Path(settings.state_dir).expanduser()
             / "scratch"
             / (str(message.get("thread_id") or message_id))
-            / message_id
         )
         cwd.mkdir(parents=True, exist_ok=True)
+        session_id = thread.get("session_id")
 
     prompt = build_prompt(message, worktree, branch, settings.extra_instructions, cwd=live_cwd)
     log(f"{message_id} {message['kind']} from {message['sender']}: {cwd}")
@@ -635,7 +655,7 @@ def handle(
             settings,
             prompt,
             cwd,
-            None,
+            session_id,
             artifacts / "run.log",
             on_process=slot.on_process if slot is not None else None,
         )
@@ -655,12 +675,15 @@ def handle(
             "artifacts": ["run.log"],
         }
 
-        if worktree is not None and not outcome.get("timeout"):
+        timed_out = bool(outcome.get("timeout"))
+        if worktree is not None:
+            # A timed-out attempt is committed too: the next verdict comes back to the
+            # same worktree, and its work must not be left uncommitted there.
             with repo_lock(settings, repo, "commit"):
-                commit_attempt(settings, worktree, message)
+                commit_attempt(settings, worktree, message, timeout=timed_out)
             result_meta.update(collect_diff(worktree, artifacts, base_commit, head_before))
             result_meta["artifacts"].extend(["patch.diff", "attempt.diff"])
-            if meta.get("checks"):
+            if meta.get("checks") and not timed_out:
                 if meta.get("checks_parallel"):
                     result_meta["checks"] = run_checks(worktree, artifacts)
                 else:
@@ -669,10 +692,11 @@ def handle(
                 result_meta["artifacts"].append("checks.txt")
 
         body = outcome.get("text") or "(empty report: the agent returned no text)"
-        if outcome.get("timeout"):
+        if timed_out:
             body = (
-                "The task was killed on timeout. The full log is in the run.log artifact.\n\n"
-                + body
+                "The task was killed on timeout. Unfinished work is committed to the "
+                "thread branch, so the next verdict continues from it. The full log is "
+                "in the run.log artifact.\n\n" + body
             )
         if outcome.get("errors"):
             body += "\n\nError lines from the log:\n" + "\n".join(outcome["errors"][:10])
@@ -793,11 +817,15 @@ class Slot:
             self._busy = False
 
     def run_message(self, message: dict[str, Any]) -> None:
-        """One-shot slot for the elastic pool: execute a lease, then stop."""
+        """One-shot slot for the elastic pool: execute a lease, then disappear."""
         try:
             self.execute(message)
         finally:
-            self.report("stopped")
+            try:
+                self.client.remove_worker(self.owner)
+            except Exception as exc:  # noqa: BLE001 - a stale row must not break the pool
+                log(f"{self.owner} could not remove itself: {exc}")
+                self.report("stopped")
             self.client.close()
 
 
@@ -834,6 +862,7 @@ class Pool:
         self.settings = settings
         self.stop = stop
         self.http = http
+        self.owner = f"{settings.agent}#pool"
         self._lock = threading.Lock()
         self._free: list[int] = []
         self._next_index = 0
@@ -845,6 +874,13 @@ class Pool:
 
     def start(self) -> None:
         self._dispatcher.start()
+
+    def _report(self, client: Client, state: str) -> None:
+        """Registry updates are best effort: the queue stays the source of truth."""
+        try:
+            client.report_worker(self.owner, state)
+        except Exception as exc:  # noqa: BLE001 - a registry hiccup must not stop the pool
+            log(f"{self.owner} registry {state} failed: {exc}")
 
     def _take_index(self) -> int:
         with self._lock:
@@ -861,8 +897,13 @@ class Pool:
     def _dispatch(self) -> None:
         client = Client(self.settings, http=self.http)
         log(f"{self.settings.agent} pool: unlimited slots")
+        last_report = 0.0
         try:
             while not self.stop.is_set():
+                now = time.monotonic()
+                if now - last_report >= 60:
+                    self._report(client, "idle")
+                    last_report = now
                 index = self._take_index()
                 slot = Slot(self.settings, index, self.stop, http=self.http)
                 try:
@@ -891,6 +932,7 @@ class Pool:
                     self._threads[index] = thread
                 thread.start()
         finally:
+            self._report(client, "stopped")
             client.close()
 
     def _run(self, index: int, slot: Slot, message: dict[str, Any]) -> None:

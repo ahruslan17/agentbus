@@ -4,14 +4,15 @@ A thread is closed when it has no `queued` or `leased` messages: nothing can sta
 its worktree any more. The newest closed threads stay (`--keep`, default 50); for the
 rest this removes
 
-- `<state_dir>/worktrees/<message_id>` (plus legacy `<state_dir>/worktrees/<thread>`)
+- `<state_dir>/worktrees/<thread>` (the thread worktree) and
+  `<state_dir>/worktrees/<message>` (isolated messages and old per-message worktrees)
   via `git worktree remove --force`,
-- `<artifacts_dir>/<message_id>` for its messages,
-- `<state_dir>/threads/<message_id>.json` (the worktree base commit; legacy
-  `<thread>.json` is removed too),
+- `<artifacts_dir>/<message>` for its messages,
+- `<state_dir>/threads/<thread>.json` and `<state_dir>/threads/<message>.json` (the
+  worktree base commits),
 
-and, with `--delete-merged-branches`, the branches `agentbus/<thread>--<message>` and the
-legacy `agentbus/<thread>` if they are fully merged into the repository's `master`/`main`
+and, with `--delete-merged-branches`, the branches `agentbus/<thread>` and
+`agentbus/<message>` if they are fully merged into the repository's `master`/`main`
 (`git branch -d`, never `-D`).
 
 A worktree with unsaved work is kept together with its artifacts and base file: its
@@ -311,14 +312,14 @@ def build_plan(
     plan = Plan()
     for record in records:
         repo = _allowed_repo(settings, record.repo)
-        legacy_worktree = settings.state_dir / "worktrees" / record.id
+        thread_worktree = settings.state_dir / "worktrees" / record.id
         keep_artifacts = False
-        if legacy_worktree.exists():
+        if thread_worktree.exists():
             keep_artifacts = _plan_worktree(
                 plan,
                 settings,
                 record,
-                legacy_worktree,
+                thread_worktree,
                 repo=repo,
                 message_id=record.id,
                 force_dirty=force_dirty,

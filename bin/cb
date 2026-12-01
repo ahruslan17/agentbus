@@ -42,6 +42,8 @@ MAILBOX_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 DEFAULT_MAILBOX = "cage-claude"
 DEFAULT_STATUS_INTERVAL = 5.0
 STATUS_MIN_STALE_SECONDS = 30.0
+LONG_LEASE_SECONDS = 40 * 60
+POOL_SLOT_SUFFIX = "#pool"
 
 
 def share_root() -> Path:
@@ -484,16 +486,44 @@ def ordinal(number: int) -> str:
     return f"{number}{suffix}"
 
 
-def format_age(raw: object, now: float) -> str | None:
+def lease_age_note(raw: object, now: float) -> str:
+    """' 6m' plus a stuck warning once a lease is older than the planning limit."""
     moment = parse_instant(raw)
     if moment is None:
-        return None
-    return human_duration(now - moment)
+        return ""
+    seconds = now - moment
+    note = f" {human_duration(seconds)}"
+    if seconds >= LONG_LEASE_SECONDS:
+        note += " (over 40m, likely stuck)"
+    return note
 
 
 def status_pending(payload: dict) -> list[dict]:
     pending = payload.get("pending")
     return [item for item in pending if isinstance(item, dict)] if isinstance(pending, list) else []
+
+
+def slot_is_live(slot: dict) -> bool:
+    return not slot.get("stale") and str(slot.get("state") or "") != "stopped"
+
+
+def slot_is_pool(slot: dict) -> bool:
+    return str(slot.get("id") or "").endswith(POOL_SLOT_SUFFIX)
+
+
+def slots_summary(workers: list[dict]) -> str:
+    live = [slot for slot in workers if slot_is_live(slot)]
+    pool_ids = {str(slot.get("id")) for slot in live if slot_is_pool(slot)}
+    fixed = [slot for slot in live if str(slot.get("id")) not in pool_ids]
+    busy = sum(1 for slot in fixed if slot.get("state") == "busy")
+    idle = sum(1 for slot in fixed if slot.get("state") == "idle")
+    parts = [f"{busy} busy", f"{idle} idle"]
+    if pool_ids:
+        parts.append("elastic pool, no cap")
+    finished = len(workers) - len(live)
+    if finished:
+        parts.append(f"{finished} finished")
+    return "slots: " + ", ".join(parts)
 
 
 def slot_line(
@@ -504,8 +534,6 @@ def slot_line(
 ) -> str:
     slot_id = str(slot.get("id") or "?")
     state = str(slot.get("state") or "unknown")
-    if slot.get("stale"):
-        return f"{slot_id} stale"
     if state != "busy":
         return f"{slot_id} {state}"
     message_id = slot.get("message_id")
@@ -518,9 +546,12 @@ def slot_line(
         line += f" ({slot['sender']})"
     item = pending_by_id.get(str(message_id)) if message_id else None
     if item is not None:
-        age = format_age(lease_started.get(str(message_id)) or item.get("updated_at"), now)
-        if age:
-            line += f" {age}"
+        started = (
+            lease_started.get(str(message_id))
+            or item.get("lease_started_at")
+            or item.get("updated_at")
+        )
+        line += lease_age_note(started, now)
     return line
 
 
@@ -537,8 +568,9 @@ def message_line(item: dict, leased_at: object, now: float) -> str:
         owner = item.get("lease_owner") or "?"
         attempt = int(item.get("attempt") or 0)
         line = f"{prefix} leased by {owner}, attempt {attempt}"
-        age = format_age(leased_at or item.get("updated_at"), now)
-        return f"{line}, {age}" if age else line
+        started = leased_at or item.get("lease_started_at") or item.get("updated_at")
+        note = lease_age_note(started, now)
+        return f"{line},{note}" if note else line
     if item.get("result_id"):
         return f"{prefix} {state} → result {item['result_id']}"
     return f"{prefix} {state}"
@@ -599,9 +631,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         if message_id:
             lease_started[str(message_id)] = event.get("at")
 
-    for slot in payload.get("workers") or []:
-        if isinstance(slot, dict):
-            print(slot_line(slot, pending_by_id, lease_started, now))
+    workers = [slot for slot in payload.get("workers") or [] if isinstance(slot, dict)]
+    if workers:
+        print(slots_summary(workers))
+    for slot in workers:
+        if not slot_is_live(slot) or slot_is_pool(slot):
+            continue
+        print(slot_line(slot, pending_by_id, lease_started, now))
 
     wanted = set(args.ids)
     for item in pending:

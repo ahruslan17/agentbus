@@ -40,14 +40,18 @@ def reply(client: TestClient, message: dict) -> None:
     assert response.status_code == 201, response.text
 
 
-def test_one_thread_leases_all_queued_messages(client: TestClient) -> None:
+def test_one_thread_is_leased_once_at_a_time(client: TestClient) -> None:
     task = send(client, kind="task", body="work")
     note = send(client, kind="note", body="note", thread_id=task["thread_id"])
 
     first = lease(client).json()
+    assert first["id"] == task["id"]
+    assert lease(client).status_code == 204
+
+    reply(client, task)
+
     second = lease(client).json()
-    assert {first["id"], second["id"]} == {task["id"], note["id"]}
-    assert first["thread_id"] == second["thread_id"]
+    assert second["id"] == note["id"]
 
 
 def test_separate_threads_are_leased_back_to_back(client: TestClient) -> None:
@@ -127,17 +131,17 @@ def test_concurrent_leases_never_hand_out_the_same_message(client: TestClient) -
         worker.join()
 
     leased = [row for row in results if row is not None]
-    assert len(leased) == 8
-    assert len({row["id"] for row in leased}) == 8
-    assert sum(1 for row in leased if row["thread_id"] == shared["thread_id"]) == 4
+    assert len(leased) == 5
+    assert len({row["id"] for row in leased}) == 5
+    assert sum(1 for row in leased if row["thread_id"] == shared["thread_id"]) == 1
 
 
-def test_expired_lease_returns_the_message_to_the_queue(client: TestClient) -> None:
+def test_expired_lease_frees_the_thread(client: TestClient) -> None:
     task = send(client, kind="task", body="work")
     send(client, kind="note", body="note", thread_id=task["thread_id"])
 
     assert lease(client).json()["id"] == task["id"]
-    assert lease(client).status_code == 200
+    assert lease(client).status_code == 204
 
     with store.connect(TEST_URL) as conn:
         conn.execute("update messages set lease_until = now() - interval '1 minute'")

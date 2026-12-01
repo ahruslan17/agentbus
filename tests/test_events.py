@@ -188,6 +188,15 @@ def test_workers_list_marks_stale_heartbeat(client: TestClient) -> None:
     assert workers["local-opencode#2"]["stale"] is True
 
 
+def test_worker_can_remove_itself(client: TestClient) -> None:
+    url = worker_url("local-opencode", 7)
+    assert client.put(url, json=worker_payload(state="busy")).status_code == 200
+
+    assert client.delete(url).status_code == 204
+    assert client.get("/v1/workers").json()["workers"] == []
+    assert client.delete(url).status_code == 204
+
+
 def test_events_after_cursor_returns_only_new_ascending(client: TestClient) -> None:
     first = send(client, body="first")
     second = send(client, body="second")
