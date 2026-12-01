@@ -11,8 +11,8 @@ RestartSec=10
 KillSignal=SIGTERM
 # Only the worker gets SIGTERM; running opencode children finish within TimeoutStopSec.
 KillMode=mixed
-# Must be >= AGENTBUS_STOP_GRACE, which defaults to AGENTBUS_TASK_TIMEOUT (2400s).
-TimeoutStopSec=2460
+# Must be >= AGENTBUS_STOP_GRACE, which defaults to AGENTBUS_TASK_TIMEOUT (5400s).
+TimeoutStopSec=5460
 
 [Install]
 WantedBy=default.target

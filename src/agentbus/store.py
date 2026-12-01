@@ -224,11 +224,12 @@ def lease_message(
     """Atomically hand one queued message for `agent` to it.
 
     The whole lease (reap, pick, update) runs in the caller's transaction under
-    `LEASE_LOCK_KEY`, so the lock lives until the transaction commits. A message is only
-    handed out if nothing else in its thread is leased: one thread means one running
-    executor. Among the rest, the sender with the fewest current leases for this
-    recipient goes first, then the oldest message. `per_sender_limit > 0` caps how many
-    messages of one sender may be leased to this recipient at once.
+    `LEASE_LOCK_KEY`, so the lock lives until the transaction commits. Any queued
+    message can be leased: messages of one thread may run in parallel because every
+    message gets its own worktree. Among the rest, the sender with the fewest current
+    leases for this recipient goes first, then the oldest message.
+    `per_sender_limit > 0` caps how many messages of one sender may be leased to this
+    recipient at once.
     """
     if conn.autocommit:
         raise RuntimeError("lease_message needs a transaction: connection must not be autocommit")
@@ -259,11 +260,6 @@ def lease_message(
              where m.recipient = %(agent)s
                and m.state = 'queued'
                {kind_filter}
-               and (m.thread_id is null
-                    or not exists (select 1
-                                     from messages busy
-                                    where busy.thread_id = m.thread_id
-                                      and busy.state = 'leased'))
         )
         update messages
            set state = 'leased',

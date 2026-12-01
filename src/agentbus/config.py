@@ -117,7 +117,7 @@ class WorkerSettings:
         )
         if not repos:
             raise RuntimeError("AGENTBUS_REPOS is required (comma separated allowed prefixes)")
-        task_timeout = _int("AGENTBUS_TASK_TIMEOUT", 2400)
+        task_timeout = _int("AGENTBUS_TASK_TIMEOUT", 5400)
         return cls(
             url=os.environ.get("AGENTBUS_URL", "http://127.0.0.1:8787").rstrip("/"),
             token=_required("AGENTBUS_TOKEN"),
@@ -131,7 +131,7 @@ class WorkerSettings:
             lease_ttl_seconds=_int("AGENTBUS_LEASE_TTL", 900),
             opencode_bin=os.environ.get("AGENTBUS_OPENCODE_BIN", "opencode"),
             extra_instructions=os.environ.get("AGENTBUS_POLICY", ""),
-            slots=max(1, _int("AGENTBUS_WORKER_SLOTS", 1)),
+            slots=max(0, _int("AGENTBUS_WORKER_SLOTS", 1)),
             stop_grace_seconds=_int("AGENTBUS_STOP_GRACE", task_timeout),
             commit_author=os.environ.get(
                 "AGENTBUS_COMMIT_AUTHOR", "agentbus executor <agentbus@localhost>"

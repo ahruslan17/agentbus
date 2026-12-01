@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agentbus.config import WorkerSettings
-from agentbus.worker import Client, repo_lock, run_slots
+from agentbus.worker import Client, Pool, repo_lock, run_dynamic, run_slots
 
 from .conftest import TOKEN
 
@@ -143,6 +143,23 @@ def join_all(threads: list[threading.Thread], timeout: float = 10.0) -> None:
         assert not thread.is_alive(), f"slot {thread.name} did not stop"
 
 
+def join_pool(pool: Pool, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    for thread in pool.threads():
+        thread.join(max(0.0, deadline - time.monotonic()))
+        assert not thread.is_alive(), f"pool thread {thread.name} did not stop"
+
+
+def fast_lease(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the elastic dispatcher from long-polling for a minute after stop."""
+    original_lease = Client.lease
+
+    def lease(self, wait, owner=None):
+        return original_lease(self, wait=0, owner=owner)
+
+    monkeypatch.setattr(Client, "lease", lease)
+
+
 def journal_times(tmp_path: Path) -> tuple[list[float], list[float]]:
     starts: list[float] = []
     ends: list[float] = []
@@ -188,13 +205,14 @@ def test_two_slots_run_two_threads_of_one_repo_in_parallel(
     assert max(starts) < min(ends), "the two runs should overlap"
 
     for message in (first, second):
-        worktree = tmp_path / "state" / "worktrees" / message["thread_id"]
+        worktree = tmp_path / "state" / "worktrees" / message["id"]
         assert (worktree / "FAKE_OUTPUT").exists()
 
 
-def test_two_slots_do_not_run_two_messages_of_one_thread(
-    tmp_path: Path, repo: Path, client: TestClient, fake_opencode: Path
+def test_two_slots_run_two_messages_of_one_thread_in_parallel(
+    tmp_path: Path, repo: Path, client: TestClient, fake_opencode: Path, monkeypatch
 ) -> None:
+    monkeypatch.setenv("FAKE_SLEEP", "1")
     settings = worker_settings(tmp_path, repo, slots=2)
     stop = threading.Event()
     task = send(client, repo=str(repo), body="work")
@@ -210,7 +228,11 @@ def test_two_slots_do_not_run_two_messages_of_one_thread(
 
     starts, ends = journal_times(tmp_path)
     assert len(starts) == 2 and len(ends) == 2
-    assert ends[0] <= starts[1], "messages of one thread must not overlap"
+    assert max(starts) < min(ends), "messages of one thread must run in parallel"
+
+    worktrees = {tmp_path / "state" / "worktrees" / message["id"] for message in (task, note)}
+    assert all(worktree.is_dir() for worktree in worktrees)
+    assert len({result_of(client, message)["meta"]["branch"] for message in (task, note)}) == 2
 
 
 def test_one_slot_keeps_the_default_sequential_behaviour(
@@ -232,6 +254,57 @@ def test_one_slot_keeps_the_default_sequential_behaviour(
     starts, ends = journal_times(tmp_path)
     assert len(starts) == 2 and len(ends) == 2
     assert ends[0] <= starts[1], "one slot must not run two tasks at once"
+
+
+def test_unlimited_pool_runs_every_task_in_parallel(
+    tmp_path: Path, repo: Path, client: TestClient, fake_opencode: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("FAKE_SLEEP", "1")
+    fast_lease(monkeypatch)
+    settings = worker_settings(tmp_path, repo, slots=0)
+    stop = threading.Event()
+    tasks = [send(client, repo=str(repo), body=f"job {index}") for index in range(4)]
+
+    pool = run_dynamic(settings, stop, http=client)
+    try:
+        for task in tasks:
+            wait_for_result(client, task)
+    finally:
+        stop.set()
+        join_pool(pool)
+
+    starts, ends = journal_times(tmp_path)
+    assert len(starts) == 4 and len(ends) == 4
+    assert max(starts) < min(ends), "all four tasks should overlap"
+
+    owners = {
+        row["id"]
+        for row in client.get("/v1/workers").json()["workers"]
+        if row["id"].startswith("local-opencode#")
+    }
+    assert len(owners) == 4
+
+
+def test_unlimited_pool_stop_finishes_running_task_and_queues_late(
+    tmp_path: Path, repo: Path, client: TestClient, fake_opencode: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("FAKE_SLEEP", "1")
+    fast_lease(monkeypatch)
+    settings = worker_settings(tmp_path, repo, slots=0)
+    stop = threading.Event()
+    running = send(client, repo=str(repo), body="running")
+
+    pool = run_dynamic(settings, stop, http=client)
+    try:
+        wait_for_starts(tmp_path, 1)
+        stop.set()
+        late = send(client, repo=str(repo), body="after stop")
+    finally:
+        stop.set()
+        join_pool(pool)
+
+    assert wait_state(client, running["id"])["state"] == "done"
+    assert client.get(f"/v1/messages/{late['id']}").json()["state"] == "queued"
 
 
 def test_registry_shows_busy_slot_and_stops_both(
@@ -498,7 +571,7 @@ def test_task_makes_one_commit_and_accumulated_patch(
     base = git(repo, "rev-parse", "HEAD")
 
     message, result, artifacts = run_one(settings, client, repo=str(repo), meta={"ticket": "T4b.1"})
-    worktree = tmp_path / "state" / "worktrees" / message["thread_id"]
+    worktree = tmp_path / "state" / "worktrees" / message["id"]
 
     assert git(worktree, "rev-list", "--count", f"{base}..HEAD") == "1"
     assert (
@@ -514,12 +587,11 @@ def test_task_makes_one_commit_and_accumulated_patch(
     assert meta["head_commit"] == git(worktree, "rev-parse", "HEAD")
 
 
-def test_fix_in_same_thread_keeps_full_patch_and_separate_attempt_patch(
+def test_fix_in_same_thread_gets_its_own_worktree_and_patch(
     tmp_path: Path, repo: Path, client: TestClient, scripted_opencode
 ) -> None:
     scripted_opencode(FAKE_FILES=json.dumps({"note.txt": "one\n"}))
     settings = worker_settings(tmp_path, repo)
-    base = git(repo, "rev-parse", "HEAD")
     stop = threading.Event()
     threads = run_slots(settings, stop, http=client)
     try:
@@ -538,24 +610,86 @@ def test_fix_in_same_thread_keeps_full_patch_and_separate_attempt_patch(
         stop.set()
         join_all(threads)
 
-    worktree = tmp_path / "state" / "worktrees" / first["thread_id"]
-    assert git(worktree, "rev-list", "--count", f"{base}..HEAD") == "2"
+    first_worktree = tmp_path / "state" / "worktrees" / first["id"]
+    second_worktree = tmp_path / "state" / "worktrees" / second["id"]
+    assert first_worktree != second_worktree
+    assert (first_worktree / "note.txt").is_file()
+    assert not (first_worktree / "other.txt").exists()
+    assert (second_worktree / "other.txt").is_file()
+    assert not (second_worktree / "note.txt").exists()
 
     first_result = result_of(client, first)
     second_result = result_of(client, second)
     first_artifacts = artifacts_of(settings, first_result)
     second_artifacts = artifacts_of(settings, second_result)
-
-    full = (second_artifacts / "patch.diff").read_text(encoding="utf-8")
-    attempt = (second_artifacts / "attempt.diff").read_text(encoding="utf-8")
-    assert "note.txt" in full and "other.txt" in full
-    assert "other.txt" in attempt and "note.txt" not in attempt
-    assert second_result["meta"]["files_changed"] == ["note.txt", "other.txt"]
-    assert second_result["meta"]["attempt_files_changed"] == ["other.txt"]
+    assert first_result["meta"]["branch"] != second_result["meta"]["branch"]
 
     first_patch = (first_artifacts / "patch.diff").read_text(encoding="utf-8")
+    second_patch = (second_artifacts / "patch.diff").read_text(encoding="utf-8")
     assert "note.txt" in first_patch and "other.txt" not in first_patch
-    assert first_result["meta"]["attempt_files_changed"] == ["note.txt"]
+    assert "other.txt" in second_patch and "note.txt" not in second_patch
+    assert first_result["meta"]["files_changed"] == ["note.txt"]
+    assert second_result["meta"]["files_changed"] == ["other.txt"]
+
+
+def test_no_worktree_task_runs_in_repo_without_worker_commit(
+    tmp_path: Path, repo: Path, client: TestClient, scripted_opencode
+) -> None:
+    scripted_opencode(
+        FAKE_FILES=json.dumps({"deploy.txt": "done\n"}),
+        FAKE_JOURNAL=str(tmp_path / "journal.txt"),
+    )
+    settings = worker_settings(tmp_path, repo)
+    base = git(repo, "rev-parse", "HEAD")
+
+    _message, result, _ = run_one(
+        settings, client, repo=str(repo), meta={"worktree": False, "ticket": "OPS-deploy"}
+    )
+
+    assert result["meta"]["worktree"] is None
+    assert result["meta"]["cwd"] == str(repo)
+    assert result["meta"]["branch"] is None
+    assert result["meta"]["repo"] == str(repo)
+    assert git(repo, "rev-parse", "HEAD") == base, "no-worktree tasks must not be committed"
+    assert (repo / "deploy.txt").is_file()
+    assert str(repo) in (tmp_path / "journal.txt").read_text(encoding="utf-8")
+
+
+def test_no_worktree_task_can_use_an_explicit_cwd(
+    tmp_path: Path, client: TestClient, scripted_opencode
+) -> None:
+    target = tmp_path / "research"
+    target.mkdir()
+    scripted_opencode(FAKE_FILES=json.dumps({"notes.md": "findings\n"}))
+    settings = worker_settings(tmp_path, target)
+
+    _message, result, _ = run_one(
+        settings, client, meta={"worktree": False, "cwd": str(target), "ticket": "RESEARCH"}
+    )
+
+    assert result["meta"]["worktree"] is None
+    assert result["meta"]["cwd"] == str(target)
+    assert result["meta"]["repo"] is None
+    assert (target / "notes.md").is_file()
+
+
+def test_no_worktree_cwd_outside_allowlist_fails(
+    tmp_path: Path, client: TestClient, scripted_opencode
+) -> None:
+    scripted_opencode()
+    settings = worker_settings(tmp_path, tmp_path)
+
+    message = send(client, meta={"worktree": False, "cwd": "/etc"})
+    stop = threading.Event()
+    threads = run_slots(settings, stop, http=client)
+    try:
+        row = wait_state(client, message["id"])
+    finally:
+        stop.set()
+        join_all(threads)
+
+    assert row["state"] == "failed"
+    assert "outside AGENTBUS_REPOS" in (row.get("meta") or {}).get("state_note", "")
 
 
 def test_executor_commits_are_kept_and_included_in_patch(
@@ -569,7 +703,7 @@ def test_executor_commits_are_kept_and_included_in_patch(
     base = git(repo, "rev-parse", "HEAD")
 
     message, result, artifacts = run_one(settings, client, repo=str(repo))
-    worktree = tmp_path / "state" / "worktrees" / message["thread_id"]
+    worktree = tmp_path / "state" / "worktrees" / message["id"]
 
     assert git(worktree, "rev-list", "--count", f"{base}..HEAD") == "1"
     assert git(worktree, "log", "-1", "--format=%an <%ae>") == "executor <executor@test>"
@@ -589,7 +723,7 @@ def test_empty_attempt_makes_no_commit_and_zero_patch(
     base = git(repo, "rev-parse", "HEAD")
 
     message, result, artifacts = run_one(settings, client, repo=str(repo))
-    worktree = tmp_path / "state" / "worktrees" / message["thread_id"]
+    worktree = tmp_path / "state" / "worktrees" / message["id"]
 
     assert git(worktree, "rev-list", "--count", f"{base}..HEAD") == "0"
     assert (artifacts / "patch.diff").read_text(encoding="utf-8") == ""
@@ -698,9 +832,16 @@ def test_thread_without_base_file_falls_back_to_merge_base(
     base = git(repo, "rev-parse", "HEAD")
     message = send(client, repo=str(repo), body="old thread")
 
-    worktree = tmp_path / "state" / "worktrees" / message["thread_id"]
+    worktree = tmp_path / "state" / "worktrees" / message["id"]
     worktree.parent.mkdir(parents=True, exist_ok=True)
-    git(repo, "worktree", "add", "-b", f"agentbus/{message['thread_id']}", str(worktree))
+    git(
+        repo,
+        "worktree",
+        "add",
+        "-b",
+        f"agentbus/{message['thread_id']}--{message['id']}",
+        str(worktree),
+    )
     (worktree / "legacy.txt").write_text("legacy\n", encoding="utf-8")
     git(worktree, "-c", "user.name=e", "-c", "user.email=e@t", "add", "-A")
     git(
@@ -713,7 +854,7 @@ def test_thread_without_base_file_falls_back_to_merge_base(
         "-qm",
         "legacy change",
     )
-    base_file = tmp_path / "state" / "threads" / f"{message['thread_id']}.json"
+    base_file = tmp_path / "state" / "threads" / f"{message['id']}.json"
     assert not base_file.exists()
 
     stop = threading.Event()

@@ -6,10 +6,10 @@ description: "Delegating tasks to an OpenCode executor on the host through the l
 # agentbus
 
 You are the planner and reviewer. The executor — OpenCode on the host — does the work
-in a separate git worktree and returns a report with a diff. There are several
-executors: a pool of slots runs on the host, so independent tickets can be dispatched
-right away. You have no network: everything goes through a directory that Cage has
-already shared into the VM.
+in a separate git worktree and returns a report with a diff. The executor pool is
+elastic: it takes every queued task and runs one executor per message, so there is no
+fixed parallelism limit. You have no network: everything goes through a directory that
+Cage has already shared into the VM.
 
 ## Tools
 
@@ -63,19 +63,35 @@ from (defaults to the repository's current branch). `--thread <id>` — continue
 existing thread instead of opening a new one. `--kind task` (default) or `question` for
 questions that need no code changes.
 
+Tasks that do not write code do not need a worktree:
+
+```bash
+# research/deploy inside the repository checkout, no branch and no commit
+$CB send --to local-opencode --repo /path/to/repo \
+  --meta '{"worktree":false,"ticket":"OPS-deploy"}' \
+  "Deploy the current main to production and verify /api/health."
+
+# research in an arbitrary allowed directory
+$CB send --to local-opencode \
+  --meta '{"worktree":false,"cwd":"/path/to/dir","ticket":"RESEARCH"}' \
+  "Compare the two approaches and write findings.md."
+```
+
+`meta.worktree=false` runs in the repo checkout (or in `meta.cwd`, which must be inside
+`AGENTBUS_REPOS`). No worktree, branch, diff or commit is created; the reply reports
+`meta.cwd`.
+
 ## Parallelism
 
-The executor pool is configured by `AGENTBUS_WORKER_SLOTS` on the host; each slot is a
-separate lease owner `<agent>#<slot>` with its own worktree per thread.
+There is no slot cap: every queued task is leased and started by its own one-shot
+executor, so any number of tasks can run at once.
 
-- Send independent tickets (non-overlapping `scope_files`, different threads) right
-  away: free slots pick them up simultaneously.
-- Send a dependent ticket only after the previous one is accepted and merged into the
-  main branch, otherwise you get a conflict for no reason.
-- One thread, one execution: the queue will not hand out a second message of a thread
-  while one is `leased`. Fairness between sessions (the sender with fewer current
-  leases first) is the queue's job, not yours.
-- Do not send two tasks into one thread "for speed" — they will just queue up.
+- Send independent tickets right away, including several tasks into one thread: they
+  run in parallel, each in its own worktree and own OpenCode session.
+- Dependent work still needs the previous result: send it after reviewing, and merge
+  accepted branches in dependency order to avoid merge conflicts.
+- Fairness between sessions (the sender with fewer current leases first) is the queue's
+  job, not yours.
 
 ## Waiting
 
@@ -136,8 +152,9 @@ $CB patch <id>                 # the thread's accumulated diff
 cat ~/.agentbus/<mailbox>/inbox/<id>/attempt.diff   # diff of the last attempt only
 ```
 
-The executor works on the `agentbus/<thread_id>` branch. It does not push and does not
-merge.
+The executor works on the `agentbus/<thread_id>--<message_id>` branch. It does not push
+and does not merge. Every message has its own branch; the reply `meta.worktree` and
+`meta.branch` identify it.
 
 ## Review
 
@@ -152,11 +169,14 @@ merge.
 
 ## Verdict and acceptance
 
-Your feedback goes to the same worktree and the same OpenCode session, so the context is
-preserved:
+A verdict is a new message, so by default it starts from a fresh worktree and a fresh
+OpenCode session. To continue in the worktree of the result you are reviewing, pass its
+path explicitly:
 
 ```bash
+WT=$($CB show <result_id> | jq -r .meta.worktree)
 $CB reply <result_id> --kind verdict \
+  --meta "{\"worktree\":\"$WT\"}" \
   --body "There is no test for empty input. Also drop the debug print in api.py:112."
 ```
 
@@ -168,10 +188,10 @@ marking it accepted.
 
 ## Merge
 
-The worker commits every attempt to the `agentbus/<thread_id>` branch. Merge by branch
-(`git merge --ff-only agentbus/<thread_id>` or a regular merge), never by patch: a patch
-loses history and authorship. The executor does not push and does not merge; deployment
-is not its job either.
+The worker commits every message to its own branch. Merge accepted results by their
+branch from the reply (`meta.branch`, `git merge <branch>`) or apply the stored patch;
+never merge branches you have not reviewed. The executor does not push and does not
+merge. Deploy tasks are explicit `meta.worktree=false` tasks and leave no branch behind.
 
 ## What not to do from the VM
 

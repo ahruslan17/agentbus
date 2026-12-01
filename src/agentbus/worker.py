@@ -180,6 +180,14 @@ def _branch_of(worktree: Path) -> str:
         return ""
 
 
+def _allowed_dir(settings: WorkerSettings, raw: str) -> Path:
+    path = Path(str(raw)).expanduser().resolve()
+    allowed = tuple(Path(part).expanduser().resolve() for part in settings.repos)
+    if not any(path == prefix or prefix in path.parents for prefix in allowed):
+        raise RuntimeError(f"path outside AGENTBUS_REPOS allowlist: {path}")
+    return path
+
+
 def resolve_repo(
     settings: WorkerSettings, message: dict[str, Any], thread: dict[str, Any]
 ) -> Path | None:
@@ -187,14 +195,23 @@ def resolve_repo(
     for raw in (meta.get("repo"), thread.get("repo")):
         if not raw:
             continue
-        repo = Path(str(raw)).expanduser().resolve()
-        allowed = tuple(str(Path(p).expanduser().resolve()) for p in settings.repos)
-        if not any(str(repo).startswith(prefix) for prefix in allowed):
-            raise RuntimeError(f"repo outside AGENTBUS_REPOS allowlist: {repo}")
+        repo = _allowed_dir(settings, raw)
         if not (repo / ".git").exists():
             raise RuntimeError(f"not a git repository: {repo}")
         return repo
     return None
+
+
+def _worktree_disabled(meta: dict[str, Any]) -> bool:
+    """`meta.worktree=false` (or none/off) runs the task without a git worktree."""
+    if "worktree" not in meta:
+        return False
+    value = meta["worktree"]
+    if value is False or value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in {"", "none", "false", "off", "0"}
+    return value == 0
 
 
 @contextmanager
@@ -267,10 +284,11 @@ def _existing_worktree(
 def prepare_worktree(
     settings: WorkerSettings, message: dict[str, Any], repo: Path
 ) -> tuple[Path, str, str]:
-    """One worktree per thread: fixes land on the same branch the task created."""
+    """One worktree per message: parallel tasks of one thread stay isolated."""
     meta = message.get("meta") or {}
-    key = str(message.get("thread_id") or message["id"])
-    branch = f"agentbus/{key}"
+    key = str(message["id"])
+    thread_key = str(message.get("thread_id") or key)
+    branch = f"agentbus/{thread_key}--{key}"
     base_ref = meta.get("base_ref")
 
     if meta.get("worktree"):
@@ -295,7 +313,13 @@ def prepare_worktree(
     return path, branch, base_commit
 
 
-def build_prompt(message: dict[str, Any], worktree: Path | None, branch: str, policy: str) -> str:
+def build_prompt(
+    message: dict[str, Any],
+    worktree: Path | None,
+    branch: str,
+    policy: str,
+    cwd: Path | None = None,
+) -> str:
     meta = message.get("meta") or {}
     parts = [
         (
@@ -309,6 +333,8 @@ def build_prompt(message: dict[str, Any], worktree: Path | None, branch: str, po
     ]
     if worktree is not None:
         parts.append(f"Worktree: {worktree}. Branch: {branch}.")
+    elif cwd is not None:
+        parts.append(f"Working directory: {cwd}. No isolated git worktree was created.")
     acceptance = meta.get("acceptance")
     if acceptance:
         parts.append("Acceptance criteria:\n" + "\n".join(f"- {item}" for item in acceptance))
@@ -327,6 +353,18 @@ def build_prompt(message: dict[str, Any], worktree: Path | None, branch: str, po
             "- Run the checks the task requires.\n"
             "- Finish with a short report: what you did, which files you changed, which check "
             "commands you ran and with what result, and what remains unclear.\n"
+            "- If the task needs a decision the task text does not cover, list the options in "
+            "the report and do not pick one silently."
+        )
+    elif cwd is not None:
+        parts.append(
+            "Rules:\n"
+            "- Work only inside this working directory.\n"
+            "- Do not git push, do not merge into main, do not switch branches.\n"
+            "- Do not commit unless the task explicitly asks for it.\n"
+            "- Run the checks or commands the task requires.\n"
+            "- Finish with a short report: what you did, what changed, which commands you ran "
+            "and with what result, and what remains unclear.\n"
             "- If the task needs a decision the task text does not cover, list the options in "
             "the report and do not pick one silently."
         )
@@ -565,40 +603,46 @@ def handle(
     thread = client.thread(str(message["thread_id"])) if message.get("thread_id") else {}
     repo = resolve_repo(settings, message, thread)
 
-    if repo is not None:
+    worktree: Path | None = None
+    live_cwd: Path | None = None
+    branch = ""
+    base_commit = ""
+    head_before = ""
+    if repo is not None and not _worktree_disabled(meta):
         with repo_lock(settings, repo, "worktree"):
             worktree, branch, base_commit = prepare_worktree(settings, message, repo)
         head_before = _git(worktree, "rev-parse", "HEAD").strip()
-        session_id = thread.get("session_id")
+        cwd = worktree
+    elif repo is not None or meta.get("cwd"):
+        live_cwd = _allowed_dir(settings, meta.get("cwd") or repo)
+        if not live_cwd.is_dir():
+            raise RuntimeError(f"working directory does not exist: {live_cwd}")
+        cwd = live_cwd
     else:
-        worktree = (
+        cwd = (
             Path(settings.state_dir).expanduser()
             / "scratch"
             / (str(message.get("thread_id") or message_id))
+            / message_id
         )
-        worktree.mkdir(parents=True, exist_ok=True)
-        branch = ""
-        base_commit = ""
-        head_before = ""
-        session_id = thread.get("session_id")
+        cwd.mkdir(parents=True, exist_ok=True)
 
-    prompt = build_prompt(
-        message, worktree if repo is not None else None, branch, settings.extra_instructions
-    )
-    log(f"{message_id} {message['kind']} from {message['sender']}: {worktree}")
+    prompt = build_prompt(message, worktree, branch, settings.extra_instructions, cwd=live_cwd)
+    log(f"{message_id} {message['kind']} from {message['sender']}: {cwd}")
 
     with Heartbeat(client, message_id, settings.lease_ttl_seconds // 3, slot=slot):
         outcome = run_opencode(
             settings,
             prompt,
-            worktree,
-            session_id,
+            cwd,
+            None,
             artifacts / "run.log",
             on_process=slot.on_process if slot is not None else None,
         )
 
         result_meta: dict[str, Any] = {
-            "worktree": str(worktree) if repo is not None else None,
+            "worktree": str(worktree) if worktree is not None else None,
+            "cwd": str(live_cwd) if live_cwd is not None else None,
             "branch": branch or None,
             "repo": str(repo) if repo else None,
             "session_id": outcome.get("session_id"),
@@ -611,8 +655,9 @@ def handle(
             "artifacts": ["run.log"],
         }
 
-        if repo is not None and not outcome.get("timeout"):
-            commit_attempt(settings, worktree, message)
+        if worktree is not None and not outcome.get("timeout"):
+            with repo_lock(settings, repo, "commit"):
+                commit_attempt(settings, worktree, message)
             result_meta.update(collect_diff(worktree, artifacts, base_commit, head_before))
             result_meta["artifacts"].extend(["patch.diff", "attempt.diff"])
             if meta.get("checks"):
@@ -723,23 +768,35 @@ class Slot:
                     except Exception as exc:  # noqa: BLE001 - the lease expires on its own
                         log(f"{self.owner} could not release {stopped_id}: {exc}")
                     continue
-                message_id = str(message.get("id"))
-                self.report("busy", message_id)
-                self._busy = True
-                try:
-                    handle(self.settings, self.client, message, slot=self)
-                except Exception as exc:  # noqa: BLE001 - one bad task must not stop the slot
-                    log(f"{message_id} failed: {exc}")
-                    try:
-                        self.client.fail(message_id, f"{type(exc).__name__}: {exc}")
-                    except httpx.HTTPError as inner:
-                        log(f"could not report failure: {inner}")
-                finally:
-                    self._busy = False
+                self.execute(message)
                 if not self.stop.is_set():
                     self.report("idle")
         finally:
             self.report("stopping")
+            self.report("stopped")
+            self.client.close()
+
+    def execute(self, message: dict[str, Any]) -> None:
+        """Run one leased message in this slot."""
+        message_id = str(message.get("id"))
+        self.report("busy", message_id)
+        self._busy = True
+        try:
+            handle(self.settings, self.client, message, slot=self)
+        except Exception as exc:  # noqa: BLE001 - one bad task must not stop the slot
+            log(f"{message_id} failed: {exc}")
+            try:
+                self.client.fail(message_id, f"{type(exc).__name__}: {exc}")
+            except httpx.HTTPError as inner:
+                log(f"could not report failure: {inner}")
+        finally:
+            self._busy = False
+
+    def run_message(self, message: dict[str, Any]) -> None:
+        """One-shot slot for the elastic pool: execute a lease, then stop."""
+        try:
+            self.execute(message)
+        finally:
             self.report("stopped")
             self.client.close()
 
@@ -760,27 +817,126 @@ def run_slots(
     return threads
 
 
-def main() -> int:
-    settings = WorkerSettings.from_env()
-    stop = threading.Event()
-    log(f"agent={settings.agent} url={settings.url} model={settings.model} slots={settings.slots}")
+class Pool:
+    """Elastic pool selected by `AGENTBUS_WORKER_SLOTS=0`.
 
-    def request_stop(_signum: int, _frame: object) -> None:
-        stop.set()
+    One dispatcher leases messages and starts a one-shot slot per message, so the number
+    of parallel executors is bounded only by the queue. Slot ids are recycled after a
+    task ends, which keeps the worker registry bounded by peak concurrency.
+    """
 
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
+    def __init__(
+        self,
+        settings: WorkerSettings,
+        stop: threading.Event,
+        http: httpx.Client | None = None,
+    ) -> None:
+        self.settings = settings
+        self.stop = stop
+        self.http = http
+        self._lock = threading.Lock()
+        self._free: list[int] = []
+        self._next_index = 0
+        self._slots: dict[int, Slot] = {}
+        self._threads: dict[int, threading.Thread] = {}
+        self._dispatcher = threading.Thread(
+            target=self._dispatch, name=f"{settings.agent}#pool", daemon=True
+        )
 
-    threads = run_slots(settings, stop)
-    slots: list[Slot] = [thread.slot for thread in threads]  # type: ignore[attr-defined]
+    def start(self) -> None:
+        self._dispatcher.start()
+
+    def _take_index(self) -> int:
+        with self._lock:
+            if self._free:
+                return self._free.pop()
+            index = self._next_index
+            self._next_index += 1
+            return index
+
+    def _drop_index(self, index: int) -> None:
+        with self._lock:
+            self._free.append(index)
+
+    def _dispatch(self) -> None:
+        client = Client(self.settings, http=self.http)
+        log(f"{self.settings.agent} pool: unlimited slots")
+        try:
+            while not self.stop.is_set():
+                index = self._take_index()
+                slot = Slot(self.settings, index, self.stop, http=self.http)
+                try:
+                    message = client.lease(wait=60, owner=slot.owner)
+                except Exception as exc:  # noqa: BLE001 - the pool must survive API hiccups
+                    log(f"{slot.owner} lease failed: {exc}")
+                    self._drop_index(index)
+                    self.stop.wait(5)
+                    continue
+                if message is None:
+                    self._drop_index(index)
+                    continue
+                if self.stop.is_set():
+                    stopped_id = str(message.get("id"))
+                    try:
+                        client.release(stopped_id, slot.owner)
+                    except Exception as exc:  # noqa: BLE001 - the lease expires on its own
+                        log(f"{slot.owner} could not release {stopped_id}: {exc}")
+                    self._drop_index(index)
+                    continue
+                thread = threading.Thread(
+                    target=self._run, args=(index, slot, message), name=slot.owner, daemon=True
+                )
+                with self._lock:
+                    self._slots[index] = slot
+                    self._threads[index] = thread
+                thread.start()
+        finally:
+            client.close()
+
+    def _run(self, index: int, slot: Slot, message: dict[str, Any]) -> None:
+        try:
+            slot.run_message(message)
+        finally:
+            with self._lock:
+                self._slots.pop(index, None)
+                self._threads.pop(index, None)
+            self._drop_index(index)
+
+    def threads(self) -> list[threading.Thread]:
+        with self._lock:
+            return [self._dispatcher, *self._threads.values()]
+
+    def slots(self) -> list[Slot]:
+        with self._lock:
+            return list(self._slots.values())
+
+
+def run_dynamic(
+    settings: WorkerSettings,
+    stop: threading.Event,
+    http: httpx.Client | None = None,
+) -> Pool:
+    """Start the elastic pool (`AGENTBUS_WORKER_SLOTS=0`) and return it."""
+    pool = Pool(settings, stop, http=http)
+    pool.start()
+    return pool
+
+
+def _wait_for_stop(
+    settings: WorkerSettings,
+    stop: threading.Event,
+    threads: Callable[[], list[threading.Thread]],
+    slots: Callable[[], list[Slot]],
+) -> None:
     deadline: float | None = None
     try:
         while True:
             if stop.is_set() and deadline is None:
-                running = sum(1 for slot in slots if slot.busy)
+                running = sum(1 for slot in slots() if slot.busy)
                 log(f"stopping, waiting for {running} running tasks")
                 deadline = time.monotonic() + settings.stop_grace_seconds
-            if not any(thread.is_alive() for thread in threads):
+            live = threads()
+            if not any(thread.is_alive() for thread in live):
                 break
             if not stop.is_set():
                 time.sleep(0.2)
@@ -789,17 +945,38 @@ def main() -> int:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 log("grace expired, killing running opencode processes")
-                for slot in slots:
+                for slot in slots():
                     slot.kill()
-                for thread in threads:
+                for thread in live:
                     thread.join(timeout=5)
                 break
-            for thread in threads:
+            for thread in live:
                 thread.join(timeout=min(0.5, remaining))
     except KeyboardInterrupt:
         stop.set()
-        for slot in slots:
+        for slot in slots():
             slot.kill()
+
+
+def main() -> int:
+    settings = WorkerSettings.from_env()
+    stop = threading.Event()
+    slots_label = "unlimited" if settings.slots == 0 else str(settings.slots)
+    log(f"agent={settings.agent} url={settings.url} model={settings.model} slots={slots_label}")
+
+    def request_stop(_signum: int, _frame: object) -> None:
+        stop.set()
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+
+    if settings.slots == 0:
+        pool = run_dynamic(settings, stop)
+        _wait_for_stop(settings, stop, pool.threads, pool.slots)
+    else:
+        threads = run_slots(settings, stop)
+        static_slots: list[Slot] = [thread.slot for thread in threads]  # type: ignore[attr-defined]
+        _wait_for_stop(settings, stop, lambda: threads, lambda: static_slots)
     log("stopped")
     return 0
 
